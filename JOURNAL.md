@@ -212,3 +212,58 @@ When appending new entries to this file, use the following Markdown template:
   - 6x NiMH rechargeable AAs (7.2 V nominal, 8.4 V full) keep motor supply safely below DRV8833's 10.8 V limit while resisting sag under catch pulses better than alkalines.
 * **Learning / Root Cause:** High-level vision/SLAM (ARCore + YOLOE) and hard-real-time inverted-pendulum stabilization have incompatible latency distributions on a mobile OS; isolating the 100 Hz loop on a microcontroller linked over 1 ms USB CDC serial gives both deterministic stability and smartphone perception.
 * **Action / Rules Updated:** Preserved all `AGENTS.md` safety invariants (port-8090 Deadman switch, time-bounded trials, conservative PID defaults, and hardware `nSLEEP` motor disarm on disconnect/crash).
+---
+
+### 2026-12-28 - Pico W C++ Hardening: Sanitizers, Static Analysis, Watchdog, Fuzz & Physics Sim
+* **Hypothesis / Goal:** Catch memory, bounds, conversion, NaN/Inf, parser, and control-sign defects on the host before flashing the Pico W to cut hardware iteration cycles.
+* **Experiment / What We Tried:**
+  1. Enabled strict compiler flags (`-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wfloat-equal -Wdouble-promotion -Wcast-align -Wnon-virtual-dtor -Werror -fno-exceptions -fno-rtti`) scoped to project sources in `pico/CMakeLists.txt`.
+  2. Enabled `ASan + UBSan` on host tests, plus `clang-format --dry-run --Werror`, `clang-tidy` (`WarningsAsErrors: '*'`), and `cppcheck --error-exitcode=1` under `make pico-lint` (wired into `make check` and `scripts/bootstrap_env.sh`).
+  3. Replaced `sscanf` in `parse_usb_line()` with a bounded, zero-alloc `strtof` parser rejecting NaN/Inf, oversized lines, and trailing garbage; added `std::isfinite()` guards across IMU reads, `dt_sec`, `PidConfig`, `HostCommand`, and PWM outputs; added `static_assert` invariants and RP2040 hardware watchdog (`watchdog_enable(500, true)`).
+  4. Extended `pico/tests/test_balance_core.cpp` with NaN/Inf tests, a 10,000-case deterministic USB parser fuzz test, and a 1,000-tick inverted-pendulum physics simulation test.
+* **Observations / Empirical Evidence:**
+  - `clang-tidy` immediately caught 6 `bugprone-misplaced-widening-cast` issues in test timestamps; `cppcheck` caught 3 `assertWithSideEffect` bugs where mutating calls lived inside `assert()`.
+  - `-fno-exceptions -fno-rtti` shrunk `balance_pico.uf2` from `132 KB` to `106 KB`.
+  - All checks (`pico-lint`, `ASan+UBSan` ctest, and `pico-uf2`) passed with zero warnings.
+* **Learning / Root Cause:** Replacing `sscanf` and running host sanitizers + a minimal inverted-pendulum sim verifies parser bounds, NaN resilience, and PID/gyro sign conventions instantaneously without risking physical crashes.
+* **Action / Rules Updated:** `make check` now runs `pico-lint` (which executes `ASan+UBSan` host tests, `clang-format`, `clang-tidy`, and `cppcheck`) before cross-compiling `balance_pico.uf2` and building the Android APK.
+---
+
+### 2026-12-28 - Code Audit Fixes, Wiring/Polarity Self-Test, I2C Recovery, Sim Mode & AI CLI API
+* **Hypothesis / Goal:** Eliminate hardware try-fail reflash loops by fixing 3 integration gaps found during code review and adding automated wiring diagnostics ("is it plugged in right?"), breadboard I2C recovery, hardware-free pendulum sim mode, and a port-8090 remote AI CLI debug/tuning API.
+* **Experiment / What We Tried:**
+  1. **Fixed 3 Android bugs:** Registered a `BroadcastReceiver` in `PicoUsbBridge.kt` so approving Android's USB dialog auto-connects and moved USB writes onto a synchronized `Dispatchers.IO` channel (off the UI thread); wired `ArCoreSessionHelper` + runtime camera permission toggle into `MainActivity.kt`; connected live `TUNE` and `MAP` commands end-to-end.
+  2. **Wiring & Polarity Self-Checks (`pico/`):** Added MPU-6050 `WHO_AM_I` (`0x75`) + `1g` gravity magnitude checks, DRV8833 `nFAULT` (`GP11`) sensing for dead 7.2 V battery / motor shorts, dual-IMU pitch delta comparison (Pico MPU-6050 vs Pixel 4 IMU) to detect inverted or 90°-rotated IMU mounting, live `MAP` axis/motor polarity remapping, and a Deadman-gated 600 ms `SELFTEST` (150 ms Left / 150 ms Right motor twitch verifying gyro motion).
+  3. **I2C Auto-Recovery & Sim Mode (`pico/`):** Added 9-clock `SCL` bus unblocking + `i2c0` re-init every 500 ms when an I2C jumper glitches, plus `SIM,1` internal inverted-pendulum mode (with hardware `nSLEEP` locked `LOW`) for pre-solder end-to-end testing.
+  4. **AI CLI Debug API & Blackbox (`android/` + `tools/scooter_cli.py`):** Added 2,000-row `FlightBlackbox` (`/flight.csv`), `/diag` JSON with plain-English wiring warnings, `/tune`, `/map`, `/sim`, and `/selftest` endpoints on `:8090`, plus stdlib-only `tools/scooter_cli.py`.
+* **Observations / Empirical Evidence:**
+  - All C++ checks (`ASan+UBSan` ctest including new dual-IMU, self-test, fault-latch, and sim tests, `clang-format`, `clang-tidy`, `cppcheck`), `balance_pico.uf2` (`113 KB`), Android JUnit tests (`ScooterCoreTest`), and `app-debug.apk` pass cleanly.
+* **Learning / Root Cause:** Having two IMUs (phone + MCU) provides an automatic physical reference to catch axis/sign mounting mistakes before motor arming, while exposing `TUNE` and `MAP` over HTTP removes C++ recompilation from the physical tuning loop.
+* **Action / Rules Updated:** Documented `FLT -> GP11`, Wireless ADB, and `tools/scooter_cli.py` workflows in `README.md` and `RESEARCH.md`.
+---
+
+### 2026-12-28 - Optional MPU-6050: 100 Hz Pixel 4 Phone-IMU USB Fallback & Portrait Gimbal-Lock Fix
+* **Hypothesis / Goal:** Make the external MPU-6050 chip optional on Day 1 (saving 4 breadboard wires) by streaming the Pixel 4's onboard tilt + gyro rates at 100 Hz over USB, while auto-upgrading to a local MPU-6050 if one is plugged in later.
+* **Experiment / What We Tried:**
+  1. Extended `CMD` USB protocol to `CMD,<vel>,<turn>,<armed>,<phone_pitch>,<phone_pitch_rate>,<phone_yaw_rate>` and added `ImuSource::kPhoneUsb` fallback in `BalanceCore` (`kMaxPhoneImuAgeMs = 60 ms`, 100 Hz gyro propagation across intermediate ticks, and empty-bus I2C probe suppression while armed).
+  2. Replaced `SensorManager.getOrientation()` in `MainActivity.kt` with `PhoneImuMath.uprightPitchDegFromRotationMatrix()` (`atan2(R[8], R[7])`) + `TYPE_GYROSCOPE` sampled at 100 Hz on a dedicated `THREAD_PRIORITY_URGENT_DISPLAY` `HandlerThread` (`HIGH_SAMPLING_RATE_SENSORS`).
+  3. Added an 800-tick C++ pendulum simulation test with `imu.valid = false` (20 ms simulated Android packet jitter) and JUnit tests for `PhoneImuMath`.
+* **Observations / Empirical Evidence:**
+  - `SensorManager.getOrientation()` hits a `±90°` gimbal-lock singularity when the Pixel 4 stands upright in portrait (folding `+15°` and `-15°` leans onto the same `-75°` pitch); `atan2(R[8], R[7])` stays linear and signed across `-180°..+180°`.
+  - Unit tests caught a second physical hazard: if a local MPU-6050 is present (`0°` mount) and drops 1 I2C packet while the phone camera is mounted tilted (`+17°`), falling back mid-flight would inject a `+17°` PID jump. Locking `local_imu_ever_seen_ = true` once an MPU-6050 is detected prevents mid-flight jumps.
+* **Learning / Root Cause:** Standard Android Euler helpers assume a flat-on-table phone (`pitch = 0°` horizontal); upright portrait robots must extract pitch directly from the world-up row of the rotation matrix.
+* **Action / Rules Updated:** Marked MPU-6050 optional in `README.md` and `RESEARCH.md`; suppressed missing-MPU warnings when `imu.source == "phone_usb"`.
+---
+
+### 2026-12-29 - Scope Down to Round-1 MVP (Preserve Non-MVP Features under `NEXT ROUND` Comments)
+* **Hypothesis / Goal:** Reduce cognitive and runtime surface area for Round-1 hardware bring-up (getting the Pixel 4 + Pico W + DRV8833 scooter to safely balance in place and tune PID gains) without losing Round-2+ code.
+* **Experiment / What We Tried:**
+  1. Audited every feature across `pico/`, `android/`, `tools/scooter_cli.py`, and `Makefile` into `mvp` vs Round-2+ (`NEXT ROUND`).
+  2. Commented out all non-`mvp` blocks in-place with explicit `NEXT ROUND (...)` markers while preserving full verbatim implementations:
+     - **Pico (`pico/`):** Parked differential steering/yaw damping (`1.g`), DRV8833 `nFAULT` (`1.h`), external MPU-6050 I2C & recovery (`1.i`), `MAP` (`1.j`), `SELFTEST` (`1.k`), `SIM` (`1.l`), and `DIAG` (`1.m`). Active Round-1 firmware runs pure Phone-IMU USB → 100 Hz PID → DRV8833 PWM + safety cutoffs (`102 KB` `.uf2`).
+     - **Android (`android/`):** Parked ARCore (`3.a`), YOLOE-11s TFLite (`3.b`), `HazardGrid` (`3.c`), `Sim`/`ARCore` UI toggles (`2.g/2.h`), web `Self-Test`/`Sim` buttons (`4.a.2/4.a.3`), and `/drive`, `/diag`, `/map`, `/sim`, `/selftest` endpoints (`4.b.4-6`). Active phone UI has only **Connect USB**, **Clear E-Stop**, and **EMERGENCY STOP**; port-8090 web UI has only **HOLD TO ARM** and **E-STOP**.
+     - **CLI (`tools/scooter_cli.py`):** Kept `status`, `tune`, `trial`, `flight-csv`, `estop`, `reset-estop`; parked `diag`, `map`, `selftest`, `sim`.
+* **Observations / Empirical Evidence:**
+  - Commenting out ARCore & TFLite native libraries for Round 1 drastically shrinks APK size and removes camera permission prompts during initial balance tuning, while keeping `grep "NEXT ROUND"` one step away for Round 2.
+* **Learning / Root Cause:** Isolating Round-1 physical bring-up to the minimum viable control + safety + telemetry loop eliminates UI clutter and non-essential state transitions before first wheel spin.
+* **Action / Rules Updated:** Updated `README.md` to document Round-1 MVP wiring and `NEXT ROUND` markers.

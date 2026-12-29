@@ -7,6 +7,9 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.net.wifi.WifiManager
 import android.os.Bundle
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Process
 import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -34,12 +37,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
+import info.benjaminhill.balancescooter.protocol.PhoneImuMath
 import info.benjaminhill.balancescooter.protocol.PicoTelemetry
 import info.benjaminhill.balancescooter.protocol.SafetyGate
+import info.benjaminhill.balancescooter.protocol.TuneSettings
 import info.benjaminhill.balancescooter.safety.DeadmanHttpServer
+import info.benjaminhill.balancescooter.safety.FlightBlackbox
+import info.benjaminhill.balancescooter.safety.ScooterSnapshot
 import info.benjaminhill.balancescooter.usb.PicoUsbBridge
-import info.benjaminhill.balancescooter.vision.HazardGrid
-import info.benjaminhill.balancescooter.vision.YoloeHazardDetector
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -47,61 +53,105 @@ import java.util.Locale
 
 class MainActivity : ComponentActivity(), SensorEventListener {
     private val safetyGate = SafetyGate(deadmanTimeoutMs = 1500L, maxTrialDurationMs = 10_000L)
-    private val hazardGrid = HazardGrid()
+    private val blackbox = FlightBlackbox(capacity = 2000)
 
     private lateinit var usbBridge: PicoUsbBridge
-    private lateinit var hazardDetector: YoloeHazardDetector
     private var deadmanServer: DeadmanHttpServer? = null
     private lateinit var sensorManager: SensorManager
+    private var imuThread: HandlerThread? = null
+    private var imuHandler: Handler? = null
 
+    @Volatile private var tuneSettings = TuneSettings()
+
+    /* NEXT ROUND (2.g, 2.h, 3.a-3.c): Vision / ARCore / YOLOE / HazardGrid & remote drive fields
+    private val hazardGrid = HazardGrid()
+    private lateinit var hazardDetector: YoloeHazardDetector
+    private lateinit var arCoreHelper: ArCoreSessionHelper
     @Volatile private var requestedVel = 0f
     @Volatile private var requestedTurn = 0f
+    @Volatile private var mapSettings = MapSettings()
+    private var arEnabledUi by mutableStateOf(false)
+    */
 
-    private var phonePitchDeg by mutableFloatStateOf(0f)
-    private var usbStatus by mutableStateOf("Tap Connect Pico USB")
+    // 100 Hz volatile Pixel 4 IMU state updated on dedicated PixelImuThread (off UI thread!)
+    @Volatile private var latestPhonePitchDeg = 0f
+    @Volatile private var latestPhonePitchRateDps = 0f
+    @Volatile private var latestPhoneYawRateDps = 0f
+    private val rotMatrixBuf = FloatArray(9)
+
+    private var phonePitchUi by mutableFloatStateOf(0f)
     private var armedUi by mutableStateOf(false)
     private var remainingSecUi by mutableFloatStateOf(0f)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         usbBridge = PicoUsbBridge(this, lifecycleScope)
-        hazardDetector = YoloeHazardDetector(this)
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
+        imuThread = HandlerThread("PixelImuThread", Process.THREAD_PRIORITY_URGENT_DISPLAY).also {
+            it.start()
+            imuHandler = Handler(it.looper)
+        }
 
         deadmanServer = DeadmanHttpServer(
             port = 8090,
             safetyGate = safetyGate,
-            telemetryProvider = { usbBridge.telemetry.value },
-            onDriveRequest = { v, t ->
-                requestedVel = v
-                requestedTurn = t
+            blackbox = blackbox,
+            snapshotProvider = {
+                ScooterSnapshot(
+                    usbConnected = usbBridge.connected.value,
+                    phonePitchDeg = latestPhonePitchDeg,
+                    tune = tuneSettings,
+                    telemetry = usbBridge.telemetry.value,
+                )
+            },
+            onTuneRequest = { updated ->
+                tuneSettings = updated
+                usbBridge.sendTune(updated)
             },
             onImmediateStop = { usbBridge.sendEmergencyStop() },
         ).also { runCatching { it.start() } }
 
-        // 50 Hz USB heartbeat + hazard-filtered command loop to Pico W
-        lifecycleScope.launch {
+        // 100 Hz low-jitter background command + Phone-IMU stream to Pico W
+        lifecycleScope.launch(Dispatchers.Default) {
+            var tick = 0
             while (isActive) {
                 val now = SystemClock.elapsedRealtime()
                 val armed = safetyGate.isArmed(now)
-                armedUi = armed
-                remainingSecUi = safetyGate.remainingBudgetSec(now)
+                val pitch = latestPhonePitchDeg
+                val pitchRate = latestPhonePitchRateDps
+                val yawRate = latestPhoneYawRateDps
 
-                val advice = hazardGrid.filterDrive(
-                    requestedVelocity = if (armed) requestedVel else 0f,
-                    requestedTurn = if (armed) requestedTurn else 0f,
-                    robotX = 0f,
-                    robotZ = 0f,
-                    robotYawRad = 0f,
-                    nowMs = now,
-                )
+                /* NEXT ROUND (3.c & 4.b.4): Filter requestedVel/requestedTurn through HazardGrid
+                val advice = hazardGrid.filterDrive(...)
+                */
                 usbBridge.sendCommand(
-                    velocity = advice.velocity,
-                    turnRate = advice.turnRate,
+                    velocity = 0f,
+                    turnRate = 0f,
                     armed = armed,
-                    phonePitchDeg = phonePitchDeg,
+                    phonePitchDeg = pitch,
+                    phonePitchRateDps = pitchRate,
+                    phoneYawRateDps = yawRate,
                 )
-                delay(20L)
+                if ((++tick % 2) == 0) {
+                    blackbox.record(
+                        timestampMs = now,
+                        armed = armed,
+                        telemetry = usbBridge.telemetry.value,
+                        phonePitchDeg = pitch,
+                    )
+                }
+                delay(10L)
+            }
+        }
+
+        // Throttled 25 Hz UI refresh on Main thread
+        lifecycleScope.launch {
+            while (isActive) {
+                val now = SystemClock.elapsedRealtime()
+                armedUi = safetyGate.isArmed(now)
+                remainingSecUi = safetyGate.remainingBudgetSec(now)
+                phonePitchUi = latestPhonePitchDeg
+                delay(40L)
             }
         }
 
@@ -109,18 +159,18 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 val connected by usbBridge.connected.collectAsState()
+                val usbStatus by usbBridge.statusText.collectAsState()
                 val telemetry by usbBridge.telemetry.collectAsState()
                 Surface(modifier = Modifier.fillMaxSize()) {
                     ScooterDashboard(
                         deadmanUrl = deadmanUrl,
                         usbConnected = connected,
                         usbStatus = usbStatus,
-                        yoloeLoaded = hazardDetector.isModelLoaded,
                         armed = armedUi,
                         remainingSec = remainingSecUi,
-                        phonePitchDeg = phonePitchDeg,
+                        phonePitchDeg = phonePitchUi,
                         telemetry = telemetry,
-                        onConnectUsb = { usbStatus = usbBridge.tryConnect() },
+                        onConnectUsb = { usbBridge.tryConnect() },
                         onEstop = {
                             safetyGate.triggerEstop()
                             usbBridge.sendEmergencyStop()
@@ -134,14 +184,17 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     override fun onResume() {
         super.onResume()
+        val handler = imuHandler
         sensorManager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)?.let {
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
+            sensorManager.registerListener(this, it, 10_000, handler)
         }
-        usbStatus = usbBridge.tryConnect()
+        sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let {
+            sensorManager.registerListener(this, it, 10_000, handler)
+        }
+        usbBridge.tryConnect()
     }
 
     override fun onPause() {
-        // Immediate living-room disarm if app backgrounds or screen locks
         safetyGate.release()
         usbBridge.sendEmergencyStop()
         sensorManager.unregisterListener(this)
@@ -150,19 +203,24 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     override fun onDestroy() {
         deadmanServer?.close()
-        hazardDetector.close()
         usbBridge.close()
+        imuThread?.quitSafely()
+        imuThread = null
+        imuHandler = null
         super.onDestroy()
     }
 
     override fun onSensorChanged(event: SensorEvent) {
-        if (event.sensor.type == Sensor.TYPE_GAME_ROTATION_VECTOR) {
-            val rotMatrix = FloatArray(9)
-            val orientation = FloatArray(3)
-            SensorManager.getRotationMatrixFromVector(rotMatrix, event.values)
-            SensorManager.getOrientation(rotMatrix, orientation)
-            // Portrait phone mounted upright: pitch around X axis
-            phonePitchDeg = Math.toDegrees(orientation[1].toDouble()).toFloat()
+        when (event.sensor.type) {
+            Sensor.TYPE_GAME_ROTATION_VECTOR -> {
+                SensorManager.getRotationMatrixFromVector(rotMatrixBuf, event.values)
+                latestPhonePitchDeg = PhoneImuMath.uprightPitchDegFromRotationMatrix(rotMatrixBuf)
+            }
+            Sensor.TYPE_GYROSCOPE -> {
+                val (pRate, yRate) = PhoneImuMath.uprightRatesDpsFromGyro(event.values[0], event.values[1])
+                latestPhonePitchRateDps = pRate
+                latestPhoneYawRateDps = yRate
+            }
         }
     }
 
@@ -188,7 +246,6 @@ private fun ScooterDashboard(
     deadmanUrl: String,
     usbConnected: Boolean,
     usbStatus: String,
-    yoloeLoaded: Boolean,
     armed: Boolean,
     remainingSec: Float,
     phonePitchDeg: Float,
@@ -202,15 +259,15 @@ private fun ScooterDashboard(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text("Pixel 4 Balance Scooter", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-        Text("Remote Deadman: $deadmanUrl")
+        Text("Deadman & Tune URL: $deadmanUrl")
 
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("State: ${if (armed) "ARMED (${String.format(Locale.US, "%.1fs", remainingSec)} left)" else "DISARMED"}")
                 Text("USB Pico W: ${if (usbConnected) "CONNECTED" else "DISCONNECTED"} ($usbStatus)")
-                Text(String.format(Locale.US, "Pico Pitch: %.2f°  |  Pixel Pitch: %.2f°", telemetry.pitchDeg, phonePitchDeg))
+                Text(String.format(Locale.US, "Pitch (Pixel -> Pico): %.2f° -> %.2f°", phonePitchDeg, telemetry.pitchDeg))
                 Text(String.format(Locale.US, "Motors L/R: %.1f%% / %.1f%%  |  Crashed: %b", telemetry.leftPwm, telemetry.rightPwm, telemetry.crashed))
-                Text("YOLOE-11s TFLite: ${if (yoloeLoaded) "Loaded" else "Drop yoloe_11s_hazard_fp16.tflite in assets/"}")
+                /* NEXT ROUND (2.f): On-screen wiring warning list */
             }
         }
 
@@ -218,6 +275,8 @@ private fun ScooterDashboard(
             Button(onClick = onConnectUsb, modifier = Modifier.weight(1f)) { Text("Connect USB") }
             Button(onClick = onResetEstop, modifier = Modifier.weight(1f)) { Text("Clear E-Stop") }
         }
+
+        /* NEXT ROUND (2.g & 2.h): Sim: ON/OFF and ARCore: ON/OFF toggle buttons */
 
         Button(
             onClick = onEstop,

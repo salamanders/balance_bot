@@ -1,5 +1,6 @@
 package info.benjaminhill.balancescooter.vision
 
+/* NEXT ROUND (3.a): ARCore 6-DoF VIO SLAM + DepthMode.AUTOMATIC session helper (preserved for Round 2)
 import android.content.Context
 import android.os.SystemClock
 import android.util.Log
@@ -96,3 +97,5 @@ class ArCoreSessionHelper(
         private const val TAG = "ArCoreSessionHelper"
     }
 }
+*/
+

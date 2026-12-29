@@ -149,3 +149,22 @@ Follow strict incrementalism ([`AGENTS.md` Section 2](AGENTS.md)): verify one ph
 2. **Tethered Stationary Balance (No ARCore/YOLOE Yet):** Tune `target_angle_deg`, `min_power_visible`, `kp`, and `kd` via `TUNE,...` using short 4–10 s Deadman-guarded trials on the living-room floor.
 3. **Rock-and-Flip Kick-Up from ~20° Bumpers:** Port the closed-loop crossover kick-up state from [`archive/python/src/balance_bot/behavior/states.py`](archive/python/src/balance_bot/behavior/states.py) once upright catch gains are empirically verified.
 4. **ARCore + YOLOE-11s Floor Hazard Avoidance:** Export `yoloe_11s_hazard_fp16.tflite`, verify `HazardGrid` projections against a cardboard box at 1.0 m and 0.4 m while rolling slowly (`velocity <= 0.25`).
+
+---
+
+## 7. Anti-Try-Fail Hardware Self-Checks & AI CLI Debugging
+
+To eliminate blind reflash cycles, the Pico W + Pixel 4 stack includes live hardware verification and a zero-dependency CLI ([`tools/scooter_cli.py`](tools/scooter_cli.py)):
+
+1. **Dual-IMU Wiring & Mounting Cross-Check:** Because both the Pixel 4 and the Pico W have IMUs, [`BalanceCore`](pico/src/balance_core.cpp) compares `phone_pitch_deg` deltas against MPU-6050 `pitch_deg` deltas whenever the robot is rocked by `>= 7°`:
+   * Opposite signs set `imu_sign_mismatch = true` → fix live without rewiring via `scooter_cli.py map --inv-pitch 1`.
+   * Zero Pico pitch change while Pixel 4 tilts sets `imu_axis_mismatch = true` (MPU-6050 rotated 90° on breadboard) → fix live via `scooter_cli.py map --swap-xy 1`.
+2. **MPU-6050 `WHO_AM_I` + `1g` Check + Breadboard Wiggle Recovery:** [`pico/src/main.cpp`](pico/src/main.cpp) verifies `0x75` (`WHO_AM_I`, accepting `0x68` and `0x70/0x72` clones while rejecting `0x00`/`0xFF`), checks `0.65g..1.35g` gravity magnitude, and clocks 9 manual `SCL` pulses + re-inits `i2c0` every 500 ms if a breadboard jumper glitches.
+3. **DRV8833 `nFAULT` (`GP11`) + 600 ms Motor Self-Test (`SELFTEST`):** Wiring DRV8833 `FLT -> GP11` catches an unpowered/switched-off 7.2 V NiMH battery (`UVLO`) or shorted motor terminal immediately. Running `scooter_cli.py selftest` holds Deadman for 0.9 s while pulsing Left (+28% for 150 ms) then Right (+28% for 150 ms) and verifying gyro response on each wheel.
+4. **Hardware-Free Pendulum Simulation (`SIM,1`):** `scooter_cli.py sim --enable 1` runs a 100 Hz inverted-pendulum physics model on the Pico W while keeping hardware `nSLEEP` (`GP10`) forced `LOW`, letting agents test the entire USB + Android + HTTP + CSV loop before soldering motor power.
+5. **Wireless AI CLI Loop (`:8090` + Wireless ADB):** Because the Pixel 4's USB-C port is plugged into the Pico W, use Android **Wireless Debugging** (`adb connect <pixel4-ip>:<port>`) for APK installs/`logcat`, and use `tools/scooter_cli.py` against `http://<pixel4-ip>:8090` (`/diag`, `/flight.csv`, `/tune`, `/map`, `/selftest`, `/sim`) for zero-reflash tuning and 2,000-row blackbox forensics. *(Note: cloud VMs outside the home LAN require Tailscale on the Pixel 4 or uploading `flight.csv` into chat.)*
+6. **Optional MPU-6050 via 100 Hz Phone-IMU USB Fallback (`imu.source = "phone_usb"`):**
+   * On Day 1, you can skip wiring the MPU-6050 entirely (4 fewer wires): [`MainActivity.kt`](android/app/src/main/java/info/benjaminhill/balancescooter/MainActivity.kt) samples `TYPE_GAME_ROTATION_VECTOR` + `TYPE_GYROSCOPE` at `100 Hz` on a dedicated `THREAD_PRIORITY_URGENT_DISPLAY` `HandlerThread`, using [`PhoneImuMath`](android/app/src/main/java/info/benjaminhill/balancescooter/protocol/PicoProtocol.kt) (`atan2(R[8], R[7])` instead of `SensorManager.getOrientation()`, avoiding the `±90°` portrait gimbal-lock singularity!) and streams 6-field `CMD` frames over USB.
+   * When no local MPU-6050 is present, [`BalanceCore`](pico/src/balance_core.cpp) balances on `kPhoneUsb` (propagating gyro rate across any 10–20 ms Android jitter and disarming if packets stall `> 60 ms` + 11 ticks). Once a local MPU-6050 is detected (`local_imu_ever_seen_`), `BalanceCore` locks onto `kLocalMpu6050` so a single motor-EMI I2C glitch never jumps mid-balance to a differently-tilted phone camera mount.
+
+
