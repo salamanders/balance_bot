@@ -119,5 +119,36 @@ class ScooterCoreTest {
         assertTrue(summary.motorSaturationPct > 30f)
         assertTrue(bb.toCsv().lines().size == 5) // Header + 3 rows + trailing empty after \n
     }
+
+    @Test
+    fun phoneImuMathAvoidsPortraitGimbalLockAndCleanFallbackDiag() {
+        // Perfectly upright portrait phone: world skyward = +Y_device (R[7]=1, R[8]=0) -> 0 deg
+        val uprightR = floatArrayOf(1f, 0f, 0f, 0f, 0f, -1f, 0f, 1f, 0f)
+        assertEquals(0f, info.benjaminhill.balancescooter.protocol.PhoneImuMath.uprightPitchDegFromRotationMatrix(uprightR), 1e-3f)
+
+        // Leaning +15 deg forward toward rear camera (-Z): R[7]=cos(15), R[8]=+sin(15)
+        val rad15 = Math.toRadians(15.0)
+        val leanFwdR = floatArrayOf(1f, 0f, 0f, 0f, 0f, -1f, 0f, kotlin.math.cos(rad15).toFloat(), kotlin.math.sin(rad15).toFloat())
+        assertEquals(15f, info.benjaminhill.balancescooter.protocol.PhoneImuMath.uprightPitchDegFromRotationMatrix(leanFwdR), 1e-2f)
+
+        // Leaning -15 deg backward toward screen (+Z): R[8]=-sin(15) (distinguishes +/- unlike getOrientation!)
+        val leanBackR = floatArrayOf(1f, 0f, 0f, 0f, 0f, -1f, 0f, kotlin.math.cos(rad15).toFloat(), -kotlin.math.sin(rad15).toFloat())
+        assertEquals(-15f, info.benjaminhill.balancescooter.protocol.PhoneImuMath.uprightPitchDegFromRotationMatrix(leanBackR), 1e-2f)
+
+        // Falling forward rotates around -X_device -> negative wxRadS yields positive pitchRateDps
+        val (pRate, yRate) = info.benjaminhill.balancescooter.protocol.PhoneImuMath.uprightRatesDpsFromGyro(-1.0f, 0.5f)
+        assertTrue(pRate > 57f)
+        assertTrue(yRate < -28f)
+
+        // 6-field CMD format
+        val fullCmd = PicoProtocol.formatCommand(0f, 0f, true, 3.25f, 12.4f, -1.5f)
+        assertEquals("CMD,0.000,0.000,1,3.25,12.40,-1.50\n", fullCmd)
+
+        // Phone-IMU fallback (imuSource=2) produces ZERO missing-MPU6050 warnings!
+        val phoneDiag = PicoProtocol.parseDiagnostics("DIAG,0,0x00,0.00,0,0,0,0,0,0,0,0,0.0,0.0,2")
+        assertNotNull(phoneDiag)
+        assertEquals("phone_usb", phoneDiag!!.imuSourceLabel)
+        assertTrue(phoneDiag.humanWarnings(usbConnected = true).isEmpty())
+    }
 }
 

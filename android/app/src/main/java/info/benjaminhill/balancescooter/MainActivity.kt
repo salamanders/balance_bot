@@ -9,6 +9,9 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.net.wifi.WifiManager
 import android.os.Bundle
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Process
 import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -39,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import info.benjaminhill.balancescooter.protocol.MapSettings
+import info.benjaminhill.balancescooter.protocol.PhoneImuMath
 import info.benjaminhill.balancescooter.protocol.PicoDiagnostics
 import info.benjaminhill.balancescooter.protocol.PicoTelemetry
 import info.benjaminhill.balancescooter.protocol.SafetyGate
@@ -50,6 +54,7 @@ import info.benjaminhill.balancescooter.usb.PicoUsbBridge
 import info.benjaminhill.balancescooter.vision.ArCoreSessionHelper
 import info.benjaminhill.balancescooter.vision.HazardGrid
 import info.benjaminhill.balancescooter.vision.YoloeHazardDetector
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -65,13 +70,21 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private lateinit var arCoreHelper: ArCoreSessionHelper
     private var deadmanServer: DeadmanHttpServer? = null
     private lateinit var sensorManager: SensorManager
+    private var imuThread: HandlerThread? = null
+    private var imuHandler: Handler? = null
 
     @Volatile private var requestedVel = 0f
     @Volatile private var requestedTurn = 0f
     @Volatile private var tuneSettings = TuneSettings()
     @Volatile private var mapSettings = MapSettings()
 
-    private var phonePitchDeg by mutableFloatStateOf(0f)
+    // High-rate volatile IMU state updated on dedicated PixelImuThread (100 Hz, off UI thread!)
+    @Volatile private var latestPhonePitchDeg = 0f
+    @Volatile private var latestPhonePitchRateDps = 0f
+    @Volatile private var latestPhoneYawRateDps = 0f
+    private val rotMatrixBuf = FloatArray(9)
+
+    private var phonePitchUi by mutableFloatStateOf(0f)
     private var armedUi by mutableStateOf(false)
     private var remainingSecUi by mutableFloatStateOf(0f)
     private var arEnabledUi by mutableStateOf(false)
@@ -89,6 +102,10 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         hazardDetector = YoloeHazardDetector(this)
         arCoreHelper = ArCoreSessionHelper(this, hazardDetector, hazardGrid)
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
+        imuThread = HandlerThread("PixelImuThread", Process.THREAD_PRIORITY_URGENT_DISPLAY).also {
+            it.start()
+            imuHandler = Handler(it.looper)
+        }
 
         deadmanServer = DeadmanHttpServer(
             port = 8090,
@@ -98,7 +115,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 val now = SystemClock.elapsedRealtime()
                 ScooterSnapshot(
                     usbConnected = usbBridge.connected.value,
-                    phonePitchDeg = phonePitchDeg,
+                    phonePitchDeg = latestPhonePitchDeg,
                     arTracking = arCoreHelper.trackingActive,
                     arX = arCoreHelper.robotX,
                     arZ = arCoreHelper.robotZ,
@@ -126,16 +143,15 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             onImmediateStop = { usbBridge.sendEmergencyStop() },
         ).also { runCatching { it.start() } }
 
-        // 50 Hz USB heartbeat + ARCore/YOLOE hazard-filtered command + flight blackbox recorder
-        lifecycleScope.launch {
+        // 100 Hz low-jitter background command + Phone-IMU stream to Pico W (off Dispatchers.Main!)
+        lifecycleScope.launch(Dispatchers.Default) {
+            var tick = 0
             while (isActive) {
                 val now = SystemClock.elapsedRealtime()
-                if (arEnabledUi) {
-                    arCoreHelper.updateFrame()
-                }
                 val armed = safetyGate.isArmed(now)
-                armedUi = armed
-                remainingSecUi = safetyGate.remainingBudgetSec(now)
+                val pitch = latestPhonePitchDeg
+                val pitchRate = latestPhonePitchRateDps
+                val yawRate = latestPhoneYawRateDps
 
                 val advice = hazardGrid.filterDrive(
                     requestedVelocity = if (armed) requestedVel else 0f,
@@ -149,18 +165,36 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     velocity = advice.velocity,
                     turnRate = advice.turnRate,
                     armed = armed,
-                    phonePitchDeg = phonePitchDeg,
+                    phonePitchDeg = pitch,
+                    phonePitchRateDps = pitchRate,
+                    phoneYawRateDps = yawRate,
                 )
-                blackbox.record(
-                    timestampMs = now,
-                    armed = armed,
-                    telemetry = usbBridge.telemetry.value,
-                    phonePitchDeg = phonePitchDeg,
-                    arX = arCoreHelper.robotX,
-                    arZ = arCoreHelper.robotZ,
-                    hazardCells = hazardGrid.activeCellCount(now),
-                )
-                delay(20L)
+                if ((++tick % 2) == 0) {
+                    blackbox.record(
+                        timestampMs = now,
+                        armed = armed,
+                        telemetry = usbBridge.telemetry.value,
+                        phonePitchDeg = pitch,
+                        arX = arCoreHelper.robotX,
+                        arZ = arCoreHelper.robotZ,
+                        hazardCells = hazardGrid.activeCellCount(now),
+                    )
+                }
+                delay(10L)
+            }
+        }
+
+        // Throttled 25 Hz UI & optional ARCore loop on Main thread
+        lifecycleScope.launch {
+            while (isActive) {
+                val now = SystemClock.elapsedRealtime()
+                if (arEnabledUi) {
+                    arCoreHelper.updateFrame()
+                }
+                armedUi = safetyGate.isArmed(now)
+                remainingSecUi = safetyGate.remainingBudgetSec(now)
+                phonePitchUi = latestPhonePitchDeg
+                delay(40L)
             }
         }
 
@@ -180,7 +214,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                         arEnabled = arEnabledUi,
                         armed = armedUi,
                         remainingSec = remainingSecUi,
-                        phonePitchDeg = phonePitchDeg,
+                        phonePitchDeg = phonePitchUi,
                         telemetry = telemetry,
                         diagnostics = diagnostics,
                         onConnectUsb = { usbBridge.tryConnect() },
@@ -214,14 +248,18 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     override fun onResume() {
         super.onResume()
+        val handler = imuHandler
+        // Request 100 Hz (10,000 us) IMU callbacks on dedicated background PixelImuThread
         sensorManager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)?.let {
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
+            sensorManager.registerListener(this, it, 10_000, handler)
+        }
+        sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let {
+            sensorManager.registerListener(this, it, 10_000, handler)
         }
         usbBridge.tryConnect()
     }
 
     override fun onPause() {
-        // Immediate living-room disarm if app backgrounds or screen locks
         safetyGate.release()
         usbBridge.sendEmergencyStop()
         arCoreHelper.pause()
@@ -235,16 +273,23 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         arCoreHelper.close()
         hazardDetector.close()
         usbBridge.close()
+        imuThread?.quitSafely()
+        imuThread = null
+        imuHandler = null
         super.onDestroy()
     }
 
     override fun onSensorChanged(event: SensorEvent) {
-        if (event.sensor.type == Sensor.TYPE_GAME_ROTATION_VECTOR) {
-            val rotMatrix = FloatArray(9)
-            val orientation = FloatArray(3)
-            SensorManager.getRotationMatrixFromVector(rotMatrix, event.values)
-            SensorManager.getOrientation(rotMatrix, orientation)
-            phonePitchDeg = Math.toDegrees(orientation[1].toDouble()).toFloat()
+        when (event.sensor.type) {
+            Sensor.TYPE_GAME_ROTATION_VECTOR -> {
+                SensorManager.getRotationMatrixFromVector(rotMatrixBuf, event.values)
+                latestPhonePitchDeg = PhoneImuMath.uprightPitchDegFromRotationMatrix(rotMatrixBuf)
+            }
+            Sensor.TYPE_GYROSCOPE -> {
+                val (pRate, yRate) = PhoneImuMath.uprightRatesDpsFromGyro(event.values[0], event.values[1])
+                latestPhonePitchRateDps = pRate
+                latestPhoneYawRateDps = yRate
+            }
         }
     }
 
@@ -293,9 +338,9 @@ private fun ScooterDashboard(
 
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("State: ${if (armed) "ARMED (${String.format(Locale.US, "%.1fs", remainingSec)} left)" else "DISARMED"}${if (diagnostics.simMode) " [SIM MODE]" else ""}")
+                Text("State: ${if (armed) "ARMED (${String.format(Locale.US, "%.1fs", remainingSec)} left)" else "DISARMED"}  |  IMU: ${diagnostics.imuSourceLabel.uppercase(Locale.US)}")
                 Text("USB Pico W: ${if (usbConnected) "CONNECTED" else "DISCONNECTED"} ($usbStatus)")
-                Text(String.format(Locale.US, "Pico Pitch: %.2f°  |  Pixel Pitch: %.2f°", telemetry.pitchDeg, phonePitchDeg))
+                Text(String.format(Locale.US, "Active Pitch: %.2f°  |  Pixel Pitch: %.2f°", telemetry.pitchDeg, phonePitchDeg))
                 Text(String.format(Locale.US, "Motors L/R: %.1f%% / %.1f%%  |  DRV Fault: %b", telemetry.leftPwm, telemetry.rightPwm, diagnostics.drvFaultLatched))
                 Text("ARCore SLAM: ${if (arEnabled) "ACTIVE" else "OFF"}  |  YOLOE: ${if (yoloeLoaded) "Loaded" else "No asset yet"}")
                 if (warnings.isNotEmpty()) {

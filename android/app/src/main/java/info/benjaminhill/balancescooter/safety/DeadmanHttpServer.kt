@@ -179,12 +179,12 @@ class DeadmanHttpServer(
         val tel = snap.telemetry
         return String.format(
             Locale.US,
-            """{"armed":%b,"estop":%b,"remaining_s":%.1f,"usb":%b,"sim":%b,"pitch":%.2f,"phone_pitch":%.2f,"left_pwm":%.1f,"right_pwm":%.1f,"crashed":%b}""",
+            """{"armed":%b,"estop":%b,"remaining_s":%.1f,"usb":%b,"imu_source":"%s","pitch":%.2f,"phone_pitch":%.2f,"left_pwm":%.1f,"right_pwm":%.1f,"crashed":%b}""",
             safetyGate.isArmed(nowMs),
             safetyGate.estopLatched,
             safetyGate.remainingBudgetSec(nowMs),
             snap.usbConnected,
-            snap.diagnostics.simMode,
+            snap.diagnostics.imuSourceLabel,
             tel.pitchDeg,
             snap.phonePitchDeg,
             tel.leftPwm,
@@ -204,7 +204,7 @@ class DeadmanHttpServer(
             Locale.US,
             """{
               "armed":%b,"estop":%b,"remaining_s":%.1f,"usb_connected":%b,
-              "imu":{"online":%b,"who_am_i":"%s","accel_g":%.2f,"i2c_recoveries":%d,"sign_mismatch":%b,"axis_mismatch":%b,"pico_pitch":%.2f,"phone_pitch":%.2f},
+              "imu":{"source":"%s","mpu_online":%b,"who_am_i":"%s","accel_g":%.2f,"i2c_recoveries":%d,"sign_mismatch":%b,"axis_mismatch":%b,"pico_pitch":%.2f,"phone_pitch":%.2f},
               "motors":{"drv_fault":%b,"self_test_state":%d,"left_moved":%b,"right_moved":%b,"left_yaw_dps":%.1f,"right_yaw_dps":%.1f},
               "sim_mode":%b,
               "arcore":{"tracking":%b,"x":%.3f,"z":%.3f,"hazard_cells":%d},
@@ -217,6 +217,7 @@ class DeadmanHttpServer(
             safetyGate.estopLatched,
             safetyGate.remainingBudgetSec(nowMs),
             s.usbConnected,
+            d.imuSourceLabel,
             d.imuOnline,
             d.whoAmIHex,
             d.accelMagG,

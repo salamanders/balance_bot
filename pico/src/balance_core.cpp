@@ -61,9 +61,13 @@ void BalanceCore::reset() {
     integral_term_ = 0.0F;
     latched_crash_ = false;
     filter_initialized_ = false;
+    local_imu_ever_seen_ = false;
     pitch_deg_ = 0.0F;
     consecutive_imu_errors_ = 0;
     dual_anchor_valid_ = false;
+    has_prev_phone_pitch_ = false;
+    last_phone_packet_ms_ = 0;
+    derived_phone_rate_dps_ = 0.0F;
     diag_.drv_fault_latched = false;
     diag_.self_test_state = SelfTestState::kIdle;
     self_test_tick_ = 0;
@@ -125,7 +129,9 @@ bool BalanceCore::start_self_test() {
 
 bool BalanceCore::apply_command(const HostCommand& cmd) {
     if (!std::isfinite(cmd.velocity) || !std::isfinite(cmd.turn_rate) ||
-        (cmd.has_phone_imu && !std::isfinite(cmd.phone_pitch_deg))) {
+        (cmd.has_phone_imu && !std::isfinite(cmd.phone_pitch_deg)) ||
+        (cmd.has_phone_rates &&
+         (!std::isfinite(cmd.phone_pitch_rate_dps) || !std::isfinite(cmd.phone_yaw_rate_dps)))) {
         return false;
     }
     if (!cmd.armed) {
@@ -136,6 +142,22 @@ bool BalanceCore::apply_command(const HostCommand& cmd) {
             diag_.self_test_state = SelfTestState::kFailed;
         }
     }
+
+    if (cmd.has_phone_imu) {
+        if (!cmd.has_phone_rates && has_prev_phone_pitch_ &&
+            cmd.timestamp_ms > last_phone_packet_ms_) {
+            const float dt_pkt =
+                static_cast<float>(cmd.timestamp_ms - last_phone_packet_ms_) * 1e-3F;
+            if (dt_pkt >= 0.002F && dt_pkt <= 0.25F) {
+                derived_phone_rate_dps_ = (cmd.phone_pitch_deg - prev_phone_pitch_deg_) / dt_pkt;
+            }
+        }
+        prev_phone_pitch_deg_ = cmd.phone_pitch_deg;
+        phone_propagated_pitch_deg_ = cmd.phone_pitch_deg;
+        last_phone_packet_ms_ = cmd.timestamp_ms;
+        has_prev_phone_pitch_ = true;
+    }
+
     last_cmd_ = cmd;
     last_cmd_.velocity = clamp(cmd.velocity, -1.0F, 1.0F);
     last_cmd_.turn_rate = clamp(cmd.turn_rate, -1.0F, 1.0F);
@@ -178,8 +200,29 @@ ImuSample BalanceCore::step_sim_pendulum(float dt_sec) {
     return s;
 }
 
+bool BalanceCore::build_phone_imu_sample(float dt_sec, uint64_t now_ms, ImuSample& out_sample) {
+    if (!last_cmd_.has_phone_imu || !has_prev_phone_pitch_ || now_ms < last_phone_packet_ms_ ||
+        (now_ms - last_phone_packet_ms_) > kMaxPhoneImuAgeMs) {
+        return false;
+    }
+    const float pitch_rate =
+        last_cmd_.has_phone_rates ? last_cmd_.phone_pitch_rate_dps : derived_phone_rate_dps_;
+    // Smoothly propagate gyro rate across intermediate 10 ms ticks between USB packets
+    if (now_ms > last_phone_packet_ms_) {
+        phone_propagated_pitch_deg_ += pitch_rate * dt_sec;
+    }
+
+    out_sample.accel_pitch_deg = phone_propagated_pitch_deg_;
+    out_sample.gyro_pitch_rate_dps = pitch_rate;
+    out_sample.gyro_yaw_rate_dps = last_cmd_.has_phone_rates ? last_cmd_.phone_yaw_rate_dps : 0.0F;
+    out_sample.accel_mag_g = 1.0F;
+    out_sample.valid = true;
+    return true;
+}
+
 void BalanceCore::update_dual_imu_check() {
-    if (!last_cmd_.has_phone_imu || !filter_initialized_) {
+    if (diag_.imu_source != ImuSource::kLocalMpu6050 || !last_cmd_.has_phone_imu ||
+        !filter_initialized_) {
         return;
     }
     if (!dual_anchor_valid_) {
@@ -191,7 +234,6 @@ void BalanceCore::update_dual_imu_check() {
     const float d_pico = pitch_deg_ - anchor_pico_pitch_;
     const float d_phone = last_cmd_.phone_pitch_deg - anchor_phone_pitch_;
 
-    // Only judge once the operator rocks the chassis by >= 7 degrees
     if (std::fabs(d_phone) >= 7.0F) {
         if (std::fabs(d_pico) < 1.5F) {
             diag_.imu_axis_mismatch = true;
@@ -279,9 +321,27 @@ ReflexOutput BalanceCore::step(const ImuSample& imu, float dt_sec, uint64_t now_
         dt_sec = 0.01F;
     }
 
-    const ImuSample raw_imu = sim_mode_ ? step_sim_pendulum(dt_sec) : imu;
-    ImuSample sample = raw_imu;
-    if (is_finite_sample(raw_imu)) {
+    // Select active IMU source: SIM > Local MPU-6050 > Fresh Pixel 4 USB IMU (only when no local
+    // MPU-6050 is present, preventing mid-flight jumps if phone camera is mounted at a tilt!)
+    ImuSample sample{};
+    bool have_valid_source = false;
+    if (sim_mode_) {
+        sample = step_sim_pendulum(dt_sec);
+        diag_.imu_source = ImuSource::kSim;
+        have_valid_source = true;
+    } else if (is_finite_sample(imu)) {
+        sample = imu;
+        local_imu_ever_seen_ = true;
+        diag_.imu_source = ImuSource::kLocalMpu6050;
+        have_valid_source = true;
+    } else if (!local_imu_ever_seen_ && build_phone_imu_sample(dt_sec, now_ms, sample)) {
+        diag_.imu_source = ImuSource::kPhoneUsb;
+        diag_.imu_sign_mismatch = false;
+        diag_.imu_axis_mismatch = false;
+        have_valid_source = true;
+    }
+
+    if (have_valid_source) {
         consecutive_imu_errors_ = 0;
         if (map_.invert_pitch) {
             sample.accel_pitch_deg = -sample.accel_pitch_deg;
@@ -293,10 +353,14 @@ ReflexOutput BalanceCore::step(const ImuSample& imu, float dt_sec, uint64_t now_
         ++consecutive_imu_errors_;
         sample = cached_imu_;
         diag_.gravity_ok = false;
+        if (consecutive_imu_errors_ > kMaxConsecutiveImuErrors) {
+            diag_.imu_source = ImuSource::kNone;
+        }
     }
     out.consecutive_imu_errors = consecutive_imu_errors_;
 
-    if (!filter_initialized_) {
+    if (!filter_initialized_ || diag_.imu_source == ImuSource::kPhoneUsb) {
+        // Seed on first sample, or use Pixel 4's hardware-fused GAME_ROTATION_VECTOR pitch directly
         pitch_deg_ = sample.accel_pitch_deg;
         filter_initialized_ = true;
     } else {
@@ -350,7 +414,6 @@ ReflexOutput BalanceCore::step(const ImuSample& imu, float dt_sec, uint64_t now_
         return out;
     }
 
-    // Optional 600 ms L/R wiring self-test (only executes while Deadman is actively held!)
     if (diag_.self_test_state == SelfTestState::kRunning) {
         return run_self_test_tick(sample, drv_fault_active);
     }
@@ -386,7 +449,6 @@ ReflexOutput BalanceCore::step(const ImuSample& imu, float dt_sec, uint64_t now_
     out.right_pwm = clamp(right, -100.0F, 100.0F);
     last_left_cmd_ = out.left_pwm;
     last_right_cmd_ = out.right_pwm;
-    // Never energize physical H-bridge pins while running in fake pendulum sim_mode!
     out.drivers_enabled = !sim_mode_;
     return out;
 }
@@ -468,7 +530,10 @@ bool parse_usb_line(const char* line, uint64_t now_ms, BalanceCore& core, bool& 
         float turn = 0.0F;
         bool armed = false;
         float phone_pitch = 0.0F;
+        float phone_pitch_rate = 0.0F;
+        float phone_yaw_rate = 0.0F;
         bool has_phone_imu = false;
+        bool has_phone_rates = false;
 
         if (!parse_next_float(cursor, vel, false) || !parse_next_float(cursor, turn, false) ||
             !parse_next_bit(cursor, armed, true)) {
@@ -481,6 +546,13 @@ bool parse_usb_line(const char* line, uint64_t now_ms, BalanceCore& core, bool& 
             has_phone_imu = true;
         }
         if (*cursor != '\0') {
+            if (!parse_next_float(cursor, phone_pitch_rate, false) ||
+                !parse_next_float(cursor, phone_yaw_rate, true)) {
+                return false;
+            }
+            has_phone_rates = true;
+        }
+        if (*cursor != '\0') {
             return false;
         }
 
@@ -489,7 +561,10 @@ bool parse_usb_line(const char* line, uint64_t now_ms, BalanceCore& core, bool& 
         cmd.turn_rate = turn;
         cmd.armed = armed;
         cmd.phone_pitch_deg = phone_pitch;
+        cmd.phone_pitch_rate_dps = phone_pitch_rate;
+        cmd.phone_yaw_rate_dps = phone_yaw_rate;
         cmd.has_phone_imu = has_phone_imu;
+        cmd.has_phone_rates = has_phone_rates;
         cmd.timestamp_ms = now_ms;
         return core.apply_command(cmd);
     }

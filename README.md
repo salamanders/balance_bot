@@ -12,7 +12,7 @@ Two-wheel self-balancing robot pairing a **Raspberry Pi Pico W (C++ 100 Hz refle
 
 * **Phone (Tier 3 Brain):** Google Pixel 4 connected to Pico W via short **USB-C → Micro-USB OTG/data cable**.
 * **Reflex MCU (Tier 1 @ 100 Hz):** Raspberry Pi Pico W (`pico/`).
-* **IMU:** MPU-6050 (`0x68`, 100 kHz I2C0) — `VCC -> 3V3`, `GND -> GND`, `SDA -> GP4`, `SCL -> GP5`.
+* **IMU (Optional on Day 1!):** Pico automatically balances off the **Pixel 4's 100 Hz IMU over USB** when no chip is wired; plug in an **MPU-6050** (`0x68` on `GP4` SDA / `GP5` SCL, `3V3`, `GND`) later only if heavy ARCore/YOLOE vision causes Android jitter, and the Pico auto-upgrades to it.
 * **Motor Driver:** DRV8833 + **6× NiMH rechargeable AAs (~7.2 V)** + 2× N20 metal gearmotors:
   * `AIN1 -> GP6`, `AIN2 -> GP7` (Left motor)
   * `BIN1 -> GP8`, `BIN2 -> GP9` (Right motor)

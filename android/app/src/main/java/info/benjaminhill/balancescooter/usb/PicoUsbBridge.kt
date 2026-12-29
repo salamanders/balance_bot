@@ -143,8 +143,24 @@ class PicoUsbBridge(
         }
     }
 
-    fun sendCommand(velocity: Float, turnRate: Float, armed: Boolean, phonePitchDeg: Float?) {
-        txChannel.trySend(PicoProtocol.formatCommand(velocity, turnRate, armed, phonePitchDeg))
+    fun sendCommand(
+        velocity: Float,
+        turnRate: Float,
+        armed: Boolean,
+        phonePitchDeg: Float?,
+        phonePitchRateDps: Float? = null,
+        phoneYawRateDps: Float? = null,
+    ) {
+        txChannel.trySend(
+            PicoProtocol.formatCommand(
+                velocity = velocity,
+                turnRate = turnRate,
+                armed = armed,
+                phonePitchDeg = phonePitchDeg,
+                phonePitchRateDps = phonePitchRateDps,
+                phoneYawRateDps = phoneYawRateDps,
+            ),
+        )
     }
 
     fun sendTune(tune: TuneSettings) {

@@ -149,13 +149,13 @@ balance::ImuSample read_mpu6050(bool swap_xy_axes) {
 void print_diagnostics(const balance::BalanceCore& core, bool imu_ready, uint8_t who_am_i,
                        float last_accel_g, uint32_t i2c_recoveries) {
     const auto& d = core.diagnostics();
-    std::printf("DIAG,%d,0x%02X,%.2f,%d,%lu,%d,%d,%d,%u,%d,%d,%.1f,%.1f\n", imu_ready ? 1 : 0,
+    std::printf("DIAG,%d,0x%02X,%.2f,%d,%lu,%d,%d,%d,%u,%d,%d,%.1f,%.1f,%u\n", imu_ready ? 1 : 0,
                 static_cast<unsigned>(who_am_i), static_cast<double>(last_accel_g),
                 d.drv_fault_latched ? 1 : 0, static_cast<unsigned long>(i2c_recoveries),
                 d.sim_mode ? 1 : 0, d.imu_sign_mismatch ? 1 : 0, d.imu_axis_mismatch ? 1 : 0,
                 static_cast<unsigned>(d.self_test_state), d.left_motor_moved ? 1 : 0,
                 d.right_motor_moved ? 1 : 0, static_cast<double>(d.left_test_yaw_dps),
-                static_cast<double>(d.right_test_yaw_dps));
+                static_cast<double>(d.right_test_yaw_dps), static_cast<unsigned>(d.imu_source));
 }
 
 } // namespace
@@ -235,8 +235,9 @@ int main() {
         last_us = now_us;
         const uint64_t now_ms = now_us / 1000;
 
-        // Auto-recover I2C every 500 ms if a breadboard jumper wiggled loose (when not in sim mode)
-        if (!core.sim_mode() && !imu_ready && (tick_count % kI2cRecoverIntervalTicks) == 0) {
+        // Only probe an absent I2C IMU while disarmed so Phone-IMU balancing stays 100% jitter-free
+        if (!core.sim_mode() && !imu_ready && !prev_drivers_enabled &&
+            (tick_count % kI2cRecoverIntervalTicks) == 0) {
             unblock_i2c_bus_lines();
             imu_ready = init_mpu6050(who_am_i);
             if (imu_ready) {

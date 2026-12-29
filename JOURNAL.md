@@ -240,3 +240,17 @@ When appending new entries to this file, use the following Markdown template:
   - All C++ checks (`ASan+UBSan` ctest including new dual-IMU, self-test, fault-latch, and sim tests, `clang-format`, `clang-tidy`, `cppcheck`), `balance_pico.uf2` (`113 KB`), Android JUnit tests (`ScooterCoreTest`), and `app-debug.apk` pass cleanly.
 * **Learning / Root Cause:** Having two IMUs (phone + MCU) provides an automatic physical reference to catch axis/sign mounting mistakes before motor arming, while exposing `TUNE` and `MAP` over HTTP removes C++ recompilation from the physical tuning loop.
 * **Action / Rules Updated:** Documented `FLT -> GP11`, Wireless ADB, and `tools/scooter_cli.py` workflows in `README.md` and `RESEARCH.md`.
+---
+
+### 2026-12-28 - Optional MPU-6050: 100 Hz Pixel 4 Phone-IMU USB Fallback & Portrait Gimbal-Lock Fix
+* **Hypothesis / Goal:** Make the external MPU-6050 chip optional on Day 1 (saving 4 breadboard wires) by streaming the Pixel 4's onboard tilt + gyro rates at 100 Hz over USB, while auto-upgrading to a local MPU-6050 if one is plugged in later.
+* **Experiment / What We Tried:**
+  1. Extended `CMD` USB protocol to `CMD,<vel>,<turn>,<armed>,<phone_pitch>,<phone_pitch_rate>,<phone_yaw_rate>` and added `ImuSource::kPhoneUsb` fallback in `BalanceCore` (`kMaxPhoneImuAgeMs = 60 ms`, 100 Hz gyro propagation across intermediate ticks, and empty-bus I2C probe suppression while armed).
+  2. Replaced `SensorManager.getOrientation()` in `MainActivity.kt` with `PhoneImuMath.uprightPitchDegFromRotationMatrix()` (`atan2(R[8], R[7])`) + `TYPE_GYROSCOPE` sampled at 100 Hz on a dedicated `THREAD_PRIORITY_URGENT_DISPLAY` `HandlerThread` (`HIGH_SAMPLING_RATE_SENSORS`).
+  3. Added an 800-tick C++ pendulum simulation test with `imu.valid = false` (20 ms simulated Android packet jitter) and JUnit tests for `PhoneImuMath`.
+* **Observations / Empirical Evidence:**
+  - `SensorManager.getOrientation()` hits a `±90°` gimbal-lock singularity when the Pixel 4 stands upright in portrait (folding `+15°` and `-15°` leans onto the same `-75°` pitch); `atan2(R[8], R[7])` stays linear and signed across `-180°..+180°`.
+  - Unit tests caught a second physical hazard: if a local MPU-6050 is present (`0°` mount) and drops 1 I2C packet while the phone camera is mounted tilted (`+17°`), falling back mid-flight would inject a `+17°` PID jump. Locking `local_imu_ever_seen_ = true` once an MPU-6050 is detected prevents mid-flight jumps.
+* **Learning / Root Cause:** Standard Android Euler helpers assume a flat-on-table phone (`pitch = 0°` horizontal); upright portrait robots must extract pitch directly from the world-up row of the rotation matrix.
+* **Action / Rules Updated:** Marked MPU-6050 optional in `README.md` and `RESEARCH.md`; suppressed missing-MPU warnings when `imu.source == "phone_usb"`.
+

@@ -261,6 +261,71 @@ void test_wiring_diagnostics_selftest_and_sim() {
     assert(core.diagnostics().drv_fault_latched);
 }
 
+void test_phone_usb_imu_fallback_and_auto_upgrade() {
+    PidConfig cfg{};
+    cfg.kp = 18.0F;
+    cfg.ki = 0.0F;
+    cfg.kd = 1.6F;
+    cfg.min_power_visible = 0.0F;
+    cfg.yaw_damping = 0.0F;
+
+    BalanceCore core(cfg);
+    float theta_deg = 5.5F;
+    float omega_dps = 0.0F;
+    constexpr float kDt = 0.01F;
+    constexpr float kGravityAccel = 120.0F;
+    constexpr float kMotorAuthority = 8.0F;
+    constexpr float kFrictionDamp = 0.6F;
+
+    bool is_ping = false;
+    std::array<char, 96> line{};
+    const ImuSample missing_mpu{0.0F, 0.0F, 0.0F, false, 0.0F};
+
+    // Stream Pixel 4 IMU over USB every 20 ms (simulating 10-20 ms Android jitter) with NO MPU-6050
+    for (uint64_t tick = 0; tick < 800; ++tick) {
+        const uint64_t now_ms = (tick + 1) * 10;
+        if ((tick % 2) == 0) {
+            (void)std::snprintf(line.data(), line.size(), "CMD,0.0,0.0,1,%.3f,%.3f,0.0",
+                                static_cast<double>(theta_deg), static_cast<double>(omega_dps));
+            assert(balance::parse_usb_line(line.data(), now_ms, core, is_ping));
+        }
+
+        const auto out = core.step(missing_mpu, kDt, now_ms);
+        assert(core.diagnostics().imu_source == balance::ImuSource::kPhoneUsb);
+        assert(out.drivers_enabled);
+        assert(!out.crashed);
+
+        const float wheel_cmd = 0.5F * (out.left_pwm + out.right_pwm);
+        const float theta_rad = theta_deg * (3.14159265F / 180.0F);
+        const float alpha_dps2 = (kGravityAccel * std::sin(theta_rad)) -
+                                 (kMotorAuthority * wheel_cmd) - (kFrictionDamp * omega_dps);
+        omega_dps += alpha_dps2 * kDt;
+        theta_deg += omega_dps * kDt;
+    }
+    assert(std::fabs(theta_deg) < 1.0F);
+    assert(std::fabs(omega_dps) < 5.0F);
+
+    // Hot-plugging a valid local MPU-6050 automatically upgrades & locks source to kLocalMpu6050
+    const auto upgraded = core.step(ImuSample{0.5F, 0.0F, 0.0F, true, 1.0F}, kDt, 8010);
+    assert(upgraded.drivers_enabled);
+    assert(core.diagnostics().imu_source == balance::ImuSource::kLocalMpu6050);
+
+    // Booting without MPU-6050 (reset) and losing fresh phone IMU (> 60 ms + 11 ticks) disarms!
+    core.reset();
+    assert(balance::parse_usb_line("CMD,0.0,0.0,1,1.0,0.0,0.0", 9000, core, is_ping));
+    const auto rearmed = core.step(missing_mpu, kDt, 9000);
+    assert(rearmed.drivers_enabled);
+    for (uint64_t i = 0; i < 18; ++i) {
+        const uint64_t t = 9010 + (i * 10);
+        // Send bare CMD without phone IMU fields while MPU-6050 is missing
+        assert(balance::parse_usb_line("CMD,0.0,0.0,1", t, core, is_ping));
+        (void)core.step(missing_mpu, kDt, t);
+    }
+    const auto blind_out = core.step(missing_mpu, kDt, 9200);
+    assert(!blind_out.drivers_enabled);
+    assert(core.diagnostics().imu_source == balance::ImuSource::kNone);
+}
+
 } // namespace
 
 int main() {
@@ -269,7 +334,8 @@ int main() {
     test_usb_parser_fuzz();
     test_inverted_pendulum_sim_stabilizes();
     test_wiring_diagnostics_selftest_and_sim();
+    test_phone_usb_imu_fallback_and_auto_upgrade();
     std::printf(
-        "All BalanceCore tests (safety, NaN, fuzz, sim, dual-IMU diag & self-test) passed.\n");
+        "All BalanceCore tests (safety, NaN, fuzz, sim, diag & Phone-IMU fallback) passed.\n");
     return 0;
 }

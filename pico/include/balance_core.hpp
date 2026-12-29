@@ -39,8 +39,11 @@ struct HostCommand {
     float velocity = 0.0F;  // [-1.0, 1.0]
     float turn_rate = 0.0F; // [-1.0, 1.0]
     bool armed = false;
-    float phone_pitch_deg = 0.0F; // Optional Pixel 4 IMU stream
+    float phone_pitch_deg = 0.0F;      // Pixel 4 upright pitch (deg)
+    float phone_pitch_rate_dps = 0.0F; // Pixel 4 pitch gyro (deg/s)
+    float phone_yaw_rate_dps = 0.0F;   // Pixel 4 yaw gyro (deg/s)
     bool has_phone_imu = false;
+    bool has_phone_rates = false;
     uint64_t timestamp_ms = 0;
 };
 
@@ -51,12 +54,20 @@ enum class SelfTestState : uint8_t {
     kFailed = 3,
 };
 
+enum class ImuSource : uint8_t {
+    kNone = 0,
+    kLocalMpu6050 = 1,
+    kPhoneUsb = 2,
+    kSim = 3,
+};
+
 struct DiagnosticsReport {
     bool gravity_ok = false;
     bool drv_fault_latched = false;
     bool sim_mode = false;
-    bool imu_sign_mismatch = false; // Pico pitch opposes Pixel 4 pitch
-    bool imu_axis_mismatch = false; // Pixel 4 tilted strongly while Pico saw ~0 pitch
+    bool imu_sign_mismatch = false; // Local MPU-6050 pitch opposes Pixel 4 pitch
+    bool imu_axis_mismatch = false; // Pixel 4 tilted strongly while MPU-6050 saw ~0 pitch
+    ImuSource imu_source = ImuSource::kNone;
     SelfTestState self_test_state = SelfTestState::kIdle;
     bool left_motor_moved = false;
     bool right_motor_moved = false;
@@ -82,6 +93,7 @@ struct ReflexOutput {
 class BalanceCore {
   public:
     static constexpr uint64_t kDeadmanTimeoutMs = 250;
+    static constexpr uint64_t kMaxPhoneImuAgeMs = 60; // Max age before phone IMU sample is stale
     static constexpr uint32_t kMaxConsecutiveImuErrors = 10;
     static constexpr size_t kMaxUsbLineBytes = 128;
     static constexpr uint32_t kSelfTestTicksPerPhase = 15; // 150 ms @ 100 Hz
@@ -113,7 +125,7 @@ class BalanceCore {
     void emergency_stop();
 
     // Deterministic 100 Hz step (no dynamic allocation, no exceptions, NaN-safe).
-    // drv_fault_active: true when DRV8833 nFAULT is pulled LOW while driver is awake.
+    // Automatically falls back to fresh Pixel 4 USB IMU when no MPU-6050 is connected.
     ReflexOutput step(const ImuSample& imu, float dt_sec, uint64_t now_ms,
                       bool drv_fault_active = false);
 
@@ -123,6 +135,7 @@ class BalanceCore {
     static bool is_valid_config(const PidConfig& cfg);
 
     ImuSample step_sim_pendulum(float dt_sec);
+    bool build_phone_imu_sample(float dt_sec, uint64_t now_ms, ImuSample& out_sample);
     void update_dual_imu_check();
     ReflexOutput run_self_test_tick(const ImuSample& sample, bool drv_fault_active);
     void apply_motor_mapping(float& left_pwm, float& right_pwm) const;
@@ -133,13 +146,21 @@ class BalanceCore {
     HostCommand last_cmd_{};
 
     bool filter_initialized_ = false;
+    bool local_imu_ever_seen_ = false;
     float pitch_deg_ = 0.0F;
     float integral_term_ = 0.0F;
     bool latched_crash_ = false;
     uint32_t consecutive_imu_errors_ = 0;
     ImuSample cached_imu_{};
 
-    // Dual-IMU correlation anchor
+    // Phone-IMU fallback state (tracks new packets + 100 Hz gyro prediction between USB frames)
+    uint64_t last_phone_packet_ms_ = 0;
+    bool has_prev_phone_pitch_ = false;
+    float prev_phone_pitch_deg_ = 0.0F;
+    float phone_propagated_pitch_deg_ = 0.0F;
+    float derived_phone_rate_dps_ = 0.0F;
+
+    // Dual-IMU correlation anchor (only active when both local MPU-6050 and Pixel 4 IMU exist)
     bool dual_anchor_valid_ = false;
     float anchor_pico_pitch_ = 0.0F;
     float anchor_phone_pitch_ = 0.0F;
@@ -162,7 +183,7 @@ class BalanceCore {
 
 // Zero-allocation ASCII line parser for USB CDC commands from Pixel 4.
 // Supported lines:
-//   CMD,<vel>,<turn>,<armed>[,<phone_pitch>]
+//   CMD,<vel>,<turn>,<armed>[,<phone_pitch>[,<phone_pitch_rate>,<phone_yaw_rate>]]
 //   TUNE,<kp>,<ki>,<kd>[,<target_deg>[,<min_pwm>]]
 //   MAP,<inv_pitch>,<swap_xy>,<inv_l>,<inv_r>,<swap_lr>
 //   SIM,<0|1>

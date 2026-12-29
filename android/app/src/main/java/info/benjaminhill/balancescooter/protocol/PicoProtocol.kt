@@ -1,6 +1,7 @@
 package info.benjaminhill.balancescooter.protocol
 
 import java.util.Locale
+import kotlin.math.atan2
 
 data class PicoTelemetry(
     val pitchDeg: Float = 0f,
@@ -27,31 +28,39 @@ data class PicoDiagnostics(
     val rightMotorMoved: Boolean = false,
     val leftTestYawDps: Float = 0f,
     val rightTestYawDps: Float = 0f,
+    val imuSource: Int = 0, // 0=none, 1=mpu6050, 2=phone_usb, 3=sim
 ) {
+    val imuSourceLabel: String
+        get() = when (imuSource) {
+            1 -> "mpu6050"
+            2 -> "phone_usb"
+            3 -> "sim"
+            else -> if (simMode) "sim" else if (imuOnline) "mpu6050" else "none"
+        }
+
     fun humanWarnings(usbConnected: Boolean): List<String> {
         if (!usbConnected) {
             return listOf("Pico W USB serial disconnected (check OTG data cable & USB permission).")
         }
         val warnings = mutableListOf<String>()
-        if (!simMode) {
-            if (!imuOnline || whoAmIHex == "0x00" || whoAmIHex == "0xFF") {
-                warnings += "MPU-6050 not responding on GP4(SDA)/GP5(SCL) (who_am_i=$whoAmIHex)."
-            } else if (accelMagG !in 0.65f..1.35f) {
-                warnings += String.format(
-                    Locale.US,
-                    "MPU-6050 gravity magnitude abnormal (%.2fg); check sensor mounting/power.",
-                    accelMagG,
-                )
-            }
-            if (drvFaultLatched) {
-                warnings += "DRV8833 nFAULT(GP11) tripped: 7.2V NiMH battery off/low or motor wire shorted."
-            }
+        val src = imuSourceLabel
+        if (src == "none") {
+            warnings += "No active IMU (MPU-6050 unwired and Pixel 4 IMU stream not yet received)."
+        } else if (src == "mpu6050" && accelMagG !in 0.65f..1.35f) {
+            warnings += String.format(
+                Locale.US,
+                "MPU-6050 gravity magnitude abnormal (%.2fg); check sensor mounting/power.",
+                accelMagG,
+            )
+        }
+        if (!simMode && drvFaultLatched) {
+            warnings += "DRV8833 nFAULT(GP11) tripped: 7.2V NiMH battery off/low or motor wire shorted."
         }
         if (imuSignMismatch) {
-            warnings += "Pico IMU pitch opposes Pixel 4 pitch! Fix via: scooter_cli.py map --inv-pitch 1"
+            warnings += "MPU-6050 pitch opposes Pixel 4 pitch! Fix via: scooter_cli.py map --inv-pitch 1"
         }
         if (imuAxisMismatch) {
-            warnings += "Pico IMU rotated 90 deg vs Pixel 4! Fix via: scooter_cli.py map --swap-xy 1"
+            warnings += "MPU-6050 rotated 90 deg vs Pixel 4! Fix via: scooter_cli.py map --swap-xy 1"
         }
         if (selfTestState == 3) {
             if (!leftMotorMoved) warnings += "Self-test FAILED: Left motor (AIN1/AIN2 GP6/GP7) did not move IMU."
@@ -77,20 +86,65 @@ data class MapSettings(
     val swapLeftRight: Boolean = false,
 )
 
+/**
+ * Gimbal-lock-free IMU math for an upright portrait-mounted Pixel 4
+ * (USB-C port at bottom, rear camera facing forward `-Z`, screen facing backward `+Z`).
+ *
+ * Avoids `SensorManager.getOrientation()`, which hits a +/-90 deg gimbal-lock singularity when
+ * the phone stands vertically!
+ */
+object PhoneImuMath {
+    /**
+     * Extracts upright pitch angle in degrees (`0 deg` = vertical, `+` = leaning forward toward
+     * rear camera, `-` = leaning backward toward screen) from Android's 3x3 row-major rotation matrix
+     * (`R[6], R[7], R[8]` = world skyward unit vector expressed in device coordinates).
+     */
+    fun uprightPitchDegFromRotationMatrix(rotMatrix: FloatArray): Float {
+        if (rotMatrix.size < 9) return 0f
+        val upY = rotMatrix[7].toDouble()
+        val upZ = rotMatrix[8].toDouble()
+        return Math.toDegrees(atan2(upZ, upY)).toFloat()
+    }
+
+    /**
+     * Maps device `TYPE_GYROSCOPE` `(wx, wy, wz)` in `rad/s` to `(pitchRateDps, yawRateDps)`
+     * matching `d(uprightPitchDeg)/dt` (+ = falling forward) and right-turn yaw (+ = turning right).
+     */
+    fun uprightRatesDpsFromGyro(wxRadS: Float, wyRadS: Float): Pair<Float, Float> {
+        val pitchRateDps = -Math.toDegrees(wxRadS.toDouble()).toFloat()
+        val yawRateDps = -Math.toDegrees(wyRadS.toDouble()).toFloat()
+        return pitchRateDps to yawRateDps
+    }
+}
+
 object PicoProtocol {
     fun formatCommand(
         velocity: Float,
         turnRate: Float,
         armed: Boolean,
         phonePitchDeg: Float? = null,
+        phonePitchRateDps: Float? = null,
+        phoneYawRateDps: Float? = null,
     ): String {
         val v = velocity.coerceIn(-1f, 1f)
         val t = turnRate.coerceIn(-1f, 1f)
         val armBit = if (armed) 1 else 0
-        return if (phonePitchDeg != null) {
-            String.format(Locale.US, "CMD,%.3f,%.3f,%d,%.2f\n", v, t, armBit, phonePitchDeg)
-        } else {
-            String.format(Locale.US, "CMD,%.3f,%.3f,%d\n", v, t, armBit)
+        return when {
+            phonePitchDeg != null && phonePitchRateDps != null && phoneYawRateDps != null ->
+                String.format(
+                    Locale.US,
+                    "CMD,%.3f,%.3f,%d,%.2f,%.2f,%.2f\n",
+                    v,
+                    t,
+                    armBit,
+                    phonePitchDeg,
+                    phonePitchRateDps,
+                    phoneYawRateDps,
+                )
+            phonePitchDeg != null ->
+                String.format(Locale.US, "CMD,%.3f,%.3f,%d,%.2f\n", v, t, armBit, phonePitchDeg)
+            else ->
+                String.format(Locale.US, "CMD,%.3f,%.3f,%d\n", v, t, armBit)
         }
     }
 
@@ -139,13 +193,16 @@ object PicoProtocol {
         val parts = trimmed.split(',')
         if (parts.size < 14) return null
         return runCatching {
+            val imuOnline = parts[1].toInt() != 0
+            val sim = parts[6].toInt() != 0
+            val defaultSrc = if (sim) 3 else if (imuOnline) 1 else 0
             PicoDiagnostics(
-                imuOnline = parts[1].toInt() != 0,
+                imuOnline = imuOnline,
                 whoAmIHex = parts[2],
                 accelMagG = parts[3].toFloat(),
                 drvFaultLatched = parts[4].toInt() != 0,
                 i2cRecoveries = parts[5].toLong(),
-                simMode = parts[6].toInt() != 0,
+                simMode = sim,
                 imuSignMismatch = parts[7].toInt() != 0,
                 imuAxisMismatch = parts[8].toInt() != 0,
                 selfTestState = parts[9].toInt(),
@@ -153,6 +210,7 @@ object PicoProtocol {
                 rightMotorMoved = parts[11].toInt() != 0,
                 leftTestYawDps = parts[12].toFloat(),
                 rightTestYawDps = parts[13].toFloat(),
+                imuSource = parts.getOrNull(14)?.toIntOrNull() ?: defaultSrc,
             )
         }.getOrNull()
     }
