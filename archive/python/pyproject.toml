@@ -5,19 +5,19 @@ description = "Self-balancing robot homebrew toy"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "mpu6050-raspberrypi>=1.2",
-    "pydantic>=2.12.5",
-    "simple-pid>=2.0.1",
-    "PyGLM>=2.7.0",
+    "mpu6050-raspberrypi",
+    "pydantic",
+    "simple-pid",
+    "PyGLM",
     "smbus2",
-    "icontract>=2.7.3",
+    "icontract",
 ]
 
 [project.optional-dependencies]
 sim = [
-    "pybullet>=3.2.7",
-    "gymnasium>=1.2.3",
-    "numpy>=2.0.0",
+    "pybullet",
+    "gymnasium",
+    "numpy",
 ]
 
 [project.scripts]
@@ -26,10 +26,10 @@ balance-bot-repl = "balance_bot.repl:main"
 
 [dependency-groups]
 dev = [
-    "ruff>=0.9.0",
-    "pytest>=8.3.0",
-    "pytest-cov>=7.1.0",
-    "mypy>=1.14.0",
+    "ruff",
+    "pytest",
+    "pytest-cov",
+    "mypy",
 ]
 
 [build-system]
