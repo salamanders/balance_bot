@@ -1,14 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- NEXT ROUND (3.a): Uncomment CAMERA & ARCore once Round-1 stationary balance is tuned
     <uses-permission android:name="android.permission.CAMERA" />
+    -->
     <uses-permission android:name="android.permission.HIGH_SAMPLING_RATE_SENSORS" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
 
-    <uses-feature android:name="android.hardware.camera.ar" android:required="false" />
     <uses-feature android:name="android.hardware.usb.host" android:required="true" />
+    <!-- NEXT ROUND (3.a):
+    <uses-feature android:name="android.hardware.camera.ar" android:required="false" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
+    -->
 
     <application
         android:allowBackup="true"
@@ -16,9 +20,11 @@
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.NoActionBar">
 
+        <!-- NEXT ROUND (3.a):
         <meta-data
             android:name="com.google.ar.core"
             android:value="optional" />
+        -->
 
         <activity
             android:name=".MainActivity"

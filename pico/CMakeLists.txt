@@ -69,7 +69,8 @@ set_source_files_properties(
 
 target_link_libraries(balance_pico
     pico_stdlib
-    hardware_i2c
+    # NEXT ROUND (1.i): Uncomment hardware_i2c when wiring external MPU-6050 on GP4/GP5
+    # hardware_i2c
     hardware_pwm
     hardware_watchdog
 )

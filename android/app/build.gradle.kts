@@ -55,10 +55,11 @@ dependencies {
     implementation(libs.androidx.compose.material3)
     implementation(libs.kotlinx.coroutines.android)
 
-    // Hardware USB CDC serial to Pico W, ARCore 6-DoF VIO/Depth, and YOLOE-11s TFLite
+    // Hardware USB CDC serial to Pico W
     implementation(libs.usb.serial.android)
-    implementation(libs.google.arcore)
-    implementation(libs.tensorflow.lite)
+    // NEXT ROUND (3.a & 3.b): Uncomment ARCore 6-DoF VIO/Depth and YOLOE-11s TFLite once balancing is tuned
+    // implementation(libs.google.arcore)
+    // implementation(libs.tensorflow.lite)
 
     testImplementation(libs.junit)
 }

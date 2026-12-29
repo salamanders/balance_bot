@@ -253,4 +253,17 @@ When appending new entries to this file, use the following Markdown template:
   - Unit tests caught a second physical hazard: if a local MPU-6050 is present (`0°` mount) and drops 1 I2C packet while the phone camera is mounted tilted (`+17°`), falling back mid-flight would inject a `+17°` PID jump. Locking `local_imu_ever_seen_ = true` once an MPU-6050 is detected prevents mid-flight jumps.
 * **Learning / Root Cause:** Standard Android Euler helpers assume a flat-on-table phone (`pitch = 0°` horizontal); upright portrait robots must extract pitch directly from the world-up row of the rotation matrix.
 * **Action / Rules Updated:** Marked MPU-6050 optional in `README.md` and `RESEARCH.md`; suppressed missing-MPU warnings when `imu.source == "phone_usb"`.
+---
 
+### 2026-12-29 - Scope Down to Round-1 MVP (Preserve Non-MVP Features under `NEXT ROUND` Comments)
+* **Hypothesis / Goal:** Reduce cognitive and runtime surface area for Round-1 hardware bring-up (getting the Pixel 4 + Pico W + DRV8833 scooter to safely balance in place and tune PID gains) without losing Round-2+ code.
+* **Experiment / What We Tried:**
+  1. Audited every feature across `pico/`, `android/`, `tools/scooter_cli.py`, and `Makefile` into `mvp` vs Round-2+ (`NEXT ROUND`).
+  2. Commented out all non-`mvp` blocks in-place with explicit `NEXT ROUND (...)` markers while preserving full verbatim implementations:
+     - **Pico (`pico/`):** Parked differential steering/yaw damping (`1.g`), DRV8833 `nFAULT` (`1.h`), external MPU-6050 I2C & recovery (`1.i`), `MAP` (`1.j`), `SELFTEST` (`1.k`), `SIM` (`1.l`), and `DIAG` (`1.m`). Active Round-1 firmware runs pure Phone-IMU USB → 100 Hz PID → DRV8833 PWM + safety cutoffs (`102 KB` `.uf2`).
+     - **Android (`android/`):** Parked ARCore (`3.a`), YOLOE-11s TFLite (`3.b`), `HazardGrid` (`3.c`), `Sim`/`ARCore` UI toggles (`2.g/2.h`), web `Self-Test`/`Sim` buttons (`4.a.2/4.a.3`), and `/drive`, `/diag`, `/map`, `/sim`, `/selftest` endpoints (`4.b.4-6`). Active phone UI has only **Connect USB**, **Clear E-Stop**, and **EMERGENCY STOP**; port-8090 web UI has only **HOLD TO ARM** and **E-STOP**.
+     - **CLI (`tools/scooter_cli.py`):** Kept `status`, `tune`, `trial`, `flight-csv`, `estop`, `reset-estop`; parked `diag`, `map`, `selftest`, `sim`.
+* **Observations / Empirical Evidence:**
+  - Commenting out ARCore & TFLite native libraries for Round 1 drastically shrinks APK size and removes camera permission prompts during initial balance tuning, while keeping `grep "NEXT ROUND"` one step away for Round 2.
+* **Learning / Root Cause:** Isolating Round-1 physical bring-up to the minimum viable control + safety + telemetry loop eliminates UI clutter and non-essential state transitions before first wheel spin.
+* **Action / Rules Updated:** Updated `README.md` to document Round-1 MVP wiring and `NEXT ROUND` markers.

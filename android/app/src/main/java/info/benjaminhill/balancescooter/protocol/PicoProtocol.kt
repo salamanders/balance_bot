@@ -14,6 +14,15 @@ data class PicoTelemetry(
     val imuErrors: Long = 0L,
 )
 
+data class TuneSettings(
+    val kp: Float = 10.0f,
+    val ki: Float = 0.0f,
+    val kd: Float = 0.5f,
+    val targetDeg: Float = 0.0f,
+    val minPwm: Float = 18.0f,
+)
+
+/* NEXT ROUND (1.h-1.m, 2.f, 4.b.5-6): PicoDiagnostics & MapSettings preserved for Round 2
 data class PicoDiagnostics(
     val imuOnline: Boolean = false,
     val whoAmIHex: String = "0x00",
@@ -70,14 +79,6 @@ data class PicoDiagnostics(
     }
 }
 
-data class TuneSettings(
-    val kp: Float = 10.0f,
-    val ki: Float = 0.0f,
-    val kd: Float = 0.5f,
-    val targetDeg: Float = 0.0f,
-    val minPwm: Float = 18.0f,
-)
-
 data class MapSettings(
     val invertPitch: Boolean = false,
     val swapXy: Boolean = false,
@@ -85,20 +86,13 @@ data class MapSettings(
     val invertRight: Boolean = false,
     val swapLeftRight: Boolean = false,
 )
+*/
 
 /**
  * Gimbal-lock-free IMU math for an upright portrait-mounted Pixel 4
  * (USB-C port at bottom, rear camera facing forward `-Z`, screen facing backward `+Z`).
- *
- * Avoids `SensorManager.getOrientation()`, which hits a +/-90 deg gimbal-lock singularity when
- * the phone stands vertically!
  */
 object PhoneImuMath {
-    /**
-     * Extracts upright pitch angle in degrees (`0 deg` = vertical, `+` = leaning forward toward
-     * rear camera, `-` = leaning backward toward screen) from Android's 3x3 row-major rotation matrix
-     * (`R[6], R[7], R[8]` = world skyward unit vector expressed in device coordinates).
-     */
     fun uprightPitchDegFromRotationMatrix(rotMatrix: FloatArray): Float {
         if (rotMatrix.size < 9) return 0f
         val upY = rotMatrix[7].toDouble()
@@ -106,10 +100,6 @@ object PhoneImuMath {
         return Math.toDegrees(atan2(upZ, upY)).toFloat()
     }
 
-    /**
-     * Maps device `TYPE_GYROSCOPE` `(wx, wy, wz)` in `rad/s` to `(pitchRateDps, yawRateDps)`
-     * matching `d(uprightPitchDeg)/dt` (+ = falling forward) and right-turn yaw (+ = turning right).
-     */
     fun uprightRatesDpsFromGyro(wxRadS: Float, wyRadS: Float): Pair<Float, Float> {
         val pitchRateDps = -Math.toDegrees(wxRadS.toDouble()).toFloat()
         val yawRateDps = -Math.toDegrees(wyRadS.toDouble()).toFloat()
@@ -156,18 +146,6 @@ object PicoProtocol {
         minPwm: Float = 18f,
     ): String = String.format(Locale.US, "TUNE,%.3f,%.4f,%.3f,%.2f,%.1f\n", kp, ki, kd, targetDeg, minPwm)
 
-    fun formatMap(map: MapSettings): String = String.format(
-        Locale.US,
-        "MAP,%d,%d,%d,%d,%d\n",
-        if (map.invertPitch) 1 else 0,
-        if (map.swapXy) 1 else 0,
-        if (map.invertLeft) 1 else 0,
-        if (map.invertRight) 1 else 0,
-        if (map.swapLeftRight) 1 else 0,
-    )
-
-    fun formatSim(enabled: Boolean): String = if (enabled) "SIM,1\n" else "SIM,0\n"
-
     fun parseTelemetry(line: String): PicoTelemetry? {
         val trimmed = line.trim()
         if (!trimmed.startsWith("TEL,")) return null
@@ -186,6 +164,19 @@ object PicoProtocol {
             )
         }.getOrNull()
     }
+
+    /* NEXT ROUND (1.j, 1.l, 1.m): formatMap, formatSim, and parseDiagnostics
+    fun formatMap(map: MapSettings): String = String.format(
+        Locale.US,
+        "MAP,%d,%d,%d,%d,%d\n",
+        if (map.invertPitch) 1 else 0,
+        if (map.swapXy) 1 else 0,
+        if (map.invertLeft) 1 else 0,
+        if (map.invertRight) 1 else 0,
+        if (map.swapLeftRight) 1 else 0,
+    )
+
+    fun formatSim(enabled: Boolean): String = if (enabled) "SIM,1\n" else "SIM,0\n"
 
     fun parseDiagnostics(line: String): PicoDiagnostics? {
         val trimmed = line.trim()
@@ -214,6 +205,7 @@ object PicoProtocol {
             )
         }.getOrNull()
     }
+    */
 }
 
 /**

@@ -8,11 +8,6 @@ namespace balance {
 
 namespace {
 
-bool is_finite_sample(const ImuSample& s) {
-    return s.valid && std::isfinite(s.accel_pitch_deg) && std::isfinite(s.gyro_pitch_rate_dps) &&
-           std::isfinite(s.gyro_yaw_rate_dps) && std::isfinite(s.accel_mag_g);
-}
-
 bool parse_next_float(const char*& cursor, float& out_val, bool allow_end) {
     if (cursor == nullptr || *cursor == '\0') {
         return false;
@@ -60,32 +55,22 @@ BalanceCore::BalanceCore(const PidConfig& cfg) : cfg_(is_valid_config(cfg) ? cfg
 void BalanceCore::reset() {
     integral_term_ = 0.0F;
     latched_crash_ = false;
-    filter_initialized_ = false;
-    local_imu_ever_seen_ = false;
     pitch_deg_ = 0.0F;
+    pitch_rate_dps_ = 0.0F;
+    yaw_rate_dps_ = 0.0F;
     consecutive_imu_errors_ = 0;
-    dual_anchor_valid_ = false;
     has_prev_phone_pitch_ = false;
     last_phone_packet_ms_ = 0;
     derived_phone_rate_dps_ = 0.0F;
-    diag_.drv_fault_latched = false;
-    diag_.self_test_state = SelfTestState::kIdle;
-    self_test_tick_ = 0;
-    last_left_cmd_ = 0.0F;
-    last_right_cmd_ = 0.0F;
 }
 
 bool BalanceCore::is_valid_config(const PidConfig& cfg) {
     return std::isfinite(cfg.kp) && std::isfinite(cfg.ki) && std::isfinite(cfg.kd) &&
            std::isfinite(cfg.target_angle_deg) && std::isfinite(cfg.integral_limit) &&
-           std::isfinite(cfg.min_power_visible) && std::isfinite(cfg.max_tilt_deg) &&
-           std::isfinite(cfg.turn_gain) && std::isfinite(cfg.yaw_damping) &&
-           std::isfinite(cfg.crash_angle_deg) && std::isfinite(cfg.complementary_alpha) &&
+           std::isfinite(cfg.min_power_visible) && std::isfinite(cfg.crash_angle_deg) &&
            cfg.kp >= 0.0F && cfg.ki >= 0.0F && cfg.kd >= 0.0F && cfg.integral_limit >= 0.0F &&
            cfg.min_power_visible >= 0.0F && cfg.min_power_visible <= 95.0F &&
-           cfg.max_tilt_deg >= 0.0F && cfg.max_tilt_deg <= 30.0F && cfg.crash_angle_deg > 10.0F &&
-           cfg.crash_angle_deg <= 80.0F && cfg.complementary_alpha >= 0.0F &&
-           cfg.complementary_alpha <= 1.0F;
+           cfg.crash_angle_deg > 10.0F && cfg.crash_angle_deg <= 80.0F;
 }
 
 bool BalanceCore::set_config(const PidConfig& cfg) {
@@ -94,36 +79,6 @@ bool BalanceCore::set_config(const PidConfig& cfg) {
     }
     cfg_ = cfg;
     integral_term_ = clamp(integral_term_, -cfg_.integral_limit, cfg_.integral_limit);
-    return true;
-}
-
-void BalanceCore::set_sim_mode(bool enabled) {
-    sim_mode_ = enabled;
-    diag_.sim_mode = enabled;
-    sim_theta_deg_ = 4.0F;
-    sim_omega_dps_ = 0.0F;
-    sim_yaw_dps_ = 0.0F;
-    reset();
-}
-
-bool BalanceCore::start_self_test() {
-    if (!last_cmd_.armed || latched_crash_) {
-        return false;
-    }
-    diag_.self_test_state = SelfTestState::kRunning;
-    diag_.left_motor_moved = false;
-    diag_.right_motor_moved = false;
-    diag_.left_test_yaw_dps = 0.0F;
-    diag_.right_test_yaw_dps = 0.0F;
-    diag_.left_test_pitch_dps = 0.0F;
-    diag_.right_test_pitch_dps = 0.0F;
-    diag_.drv_fault_latched = false;
-    self_test_tick_ = 0;
-    st_left_yaw_sum_ = 0.0F;
-    st_right_yaw_sum_ = 0.0F;
-    st_left_pitch_sum_ = 0.0F;
-    st_right_pitch_sum_ = 0.0F;
-    integral_term_ = 0.0F;
     return true;
 }
 
@@ -136,11 +91,7 @@ bool BalanceCore::apply_command(const HostCommand& cmd) {
     }
     if (!cmd.armed) {
         latched_crash_ = false;
-        diag_.drv_fault_latched = false;
         integral_term_ = 0.0F;
-        if (diag_.self_test_state == SelfTestState::kRunning) {
-            diag_.self_test_state = SelfTestState::kFailed;
-        }
     }
 
     if (cmd.has_phone_imu) {
@@ -169,12 +120,109 @@ void BalanceCore::emergency_stop() {
     last_cmd_.velocity = 0.0F;
     last_cmd_.turn_rate = 0.0F;
     integral_term_ = 0.0F;
-    last_left_cmd_ = 0.0F;
-    last_right_cmd_ = 0.0F;
-    if (diag_.self_test_state == SelfTestState::kRunning) {
-        diag_.self_test_state = SelfTestState::kFailed;
-    }
 }
+
+bool BalanceCore::read_fresh_phone_imu(float dt_sec, uint64_t now_ms, float& out_pitch_deg,
+                                       float& out_pitch_rate_dps, float& out_yaw_rate_dps) {
+    if (!last_cmd_.has_phone_imu || !has_prev_phone_pitch_ || now_ms < last_phone_packet_ms_ ||
+        (now_ms - last_phone_packet_ms_) > kMaxPhoneImuAgeMs) {
+        return false;
+    }
+    const float pitch_rate =
+        last_cmd_.has_phone_rates ? last_cmd_.phone_pitch_rate_dps : derived_phone_rate_dps_;
+    if (now_ms > last_phone_packet_ms_) {
+        phone_propagated_pitch_deg_ += pitch_rate * dt_sec;
+    }
+    out_pitch_deg = phone_propagated_pitch_deg_;
+    out_pitch_rate_dps = pitch_rate;
+    out_yaw_rate_dps = last_cmd_.has_phone_rates ? last_cmd_.phone_yaw_rate_dps : 0.0F;
+    return true;
+}
+
+ReflexOutput BalanceCore::step(float dt_sec, uint64_t now_ms) {
+    ReflexOutput out{};
+    if (!std::isfinite(dt_sec) || dt_sec <= 0.0F || dt_sec > 0.25F) {
+        dt_sec = 0.01F;
+    }
+
+    // 1. Phone-IMU over USB (100 Hz gyro propagation + 60 ms staleness guard)
+    float sample_pitch = pitch_deg_;
+    float sample_pitch_rate = pitch_rate_dps_;
+    float sample_yaw_rate = yaw_rate_dps_;
+    if (read_fresh_phone_imu(dt_sec, now_ms, sample_pitch, sample_pitch_rate, sample_yaw_rate)) {
+        consecutive_imu_errors_ = 0;
+        pitch_deg_ = sample_pitch;
+        pitch_rate_dps_ = sample_pitch_rate;
+        yaw_rate_dps_ = sample_yaw_rate;
+    } else {
+        ++consecutive_imu_errors_;
+    }
+    out.consecutive_imu_errors = consecutive_imu_errors_;
+
+    if (!std::isfinite(pitch_deg_) || !std::isfinite(pitch_rate_dps_)) {
+        pitch_deg_ = 0.0F;
+        pitch_rate_dps_ = 0.0F;
+        integral_term_ = 0.0F;
+        out.non_finite_fault = true;
+        out.drivers_enabled = false;
+        return out;
+    }
+
+    out.pitch_deg = pitch_deg_;
+    out.pitch_rate_dps = pitch_rate_dps_;
+    out.yaw_rate_dps = yaw_rate_dps_;
+
+    // 2. Safety cutoffs: 250 ms USB heartbeat deadman, +/-50 deg crash latch, & IMU blindness
+    const bool deadman_expired = !last_cmd_.armed || (now_ms < last_cmd_.timestamp_ms) ||
+                                 ((now_ms - last_cmd_.timestamp_ms) > kDeadmanTimeoutMs);
+    out.deadman_expired = deadman_expired;
+
+    if (std::fabs(pitch_deg_) > cfg_.crash_angle_deg) {
+        latched_crash_ = true;
+    }
+    out.crashed = latched_crash_;
+
+    if (deadman_expired || latched_crash_ || consecutive_imu_errors_ > kMaxConsecutiveImuErrors) {
+        integral_term_ = 0.0F;
+        out.drivers_enabled = false;
+        out.left_pwm = 0.0F;
+        out.right_pwm = 0.0F;
+        return out;
+    }
+
+    // 3. Round-1 MVP stationary 100 Hz PID + gyro-rate derivative + stiction deadband
+    const float error = pitch_deg_ - cfg_.target_angle_deg;
+
+    integral_term_ += cfg_.ki * error * dt_sec;
+    integral_term_ = clamp(integral_term_, -cfg_.integral_limit, cfg_.integral_limit);
+
+    const float pid_out = (cfg_.kp * error) + integral_term_ + (cfg_.kd * pitch_rate_dps_);
+
+    /* NEXT ROUND (1.g & 1.j): Intentional velocity lean, differential steering, yaw damping & MAP
+    const float target_deg = cfg_.target_angle_deg + (last_cmd_.velocity * cfg_.max_tilt_deg);
+    const float turn_offset =
+        (last_cmd_.turn_rate * cfg_.turn_gain) - (yaw_rate_dps_ * cfg_.yaw_damping);
+    float left = apply_deadband(pid_out + turn_offset, cfg_.min_power_visible);
+    float right = apply_deadband(pid_out - turn_offset, cfg_.min_power_visible);
+    apply_motor_mapping(left, right);
+    */
+
+    const float sym_pwm = apply_deadband(pid_out, cfg_.min_power_visible);
+    if (!std::isfinite(sym_pwm)) {
+        integral_term_ = 0.0F;
+        out.non_finite_fault = true;
+        out.drivers_enabled = false;
+        return out;
+    }
+
+    const float clamped_pwm = clamp(sym_pwm, -100.0F, 100.0F);
+    out.left_pwm = clamped_pwm;
+    out.right_pwm = clamped_pwm;
+    out.drivers_enabled = true;
+    return out;
+}
+
+/* NEXT ROUND (1.i, 1.j, 1.k, 1.l): Full implementations preserved verbatim for Round 2:
 
 ImuSample BalanceCore::step_sim_pendulum(float dt_sec) {
     constexpr float kGravityAccel = 120.0F;
@@ -198,26 +246,6 @@ ImuSample BalanceCore::step_sim_pendulum(float dt_sec) {
     s.valid = true;
     s.accel_mag_g = 1.0F;
     return s;
-}
-
-bool BalanceCore::build_phone_imu_sample(float dt_sec, uint64_t now_ms, ImuSample& out_sample) {
-    if (!last_cmd_.has_phone_imu || !has_prev_phone_pitch_ || now_ms < last_phone_packet_ms_ ||
-        (now_ms - last_phone_packet_ms_) > kMaxPhoneImuAgeMs) {
-        return false;
-    }
-    const float pitch_rate =
-        last_cmd_.has_phone_rates ? last_cmd_.phone_pitch_rate_dps : derived_phone_rate_dps_;
-    // Smoothly propagate gyro rate across intermediate 10 ms ticks between USB packets
-    if (now_ms > last_phone_packet_ms_) {
-        phone_propagated_pitch_deg_ += pitch_rate * dt_sec;
-    }
-
-    out_sample.accel_pitch_deg = phone_propagated_pitch_deg_;
-    out_sample.gyro_pitch_rate_dps = pitch_rate;
-    out_sample.gyro_yaw_rate_dps = last_cmd_.has_phone_rates ? last_cmd_.phone_yaw_rate_dps : 0.0F;
-    out_sample.accel_mag_g = 1.0F;
-    out_sample.valid = true;
-    return true;
 }
 
 void BalanceCore::update_dual_imu_check() {
@@ -313,145 +341,7 @@ ReflexOutput BalanceCore::run_self_test_tick(const ImuSample& sample, bool drv_f
     out.drivers_enabled = !sim_mode_;
     return out;
 }
-
-ReflexOutput BalanceCore::step(const ImuSample& imu, float dt_sec, uint64_t now_ms,
-                               bool drv_fault_active) {
-    ReflexOutput out{};
-    if (!std::isfinite(dt_sec) || dt_sec <= 0.0F || dt_sec > 0.25F) {
-        dt_sec = 0.01F;
-    }
-
-    // Select active IMU source: SIM > Local MPU-6050 > Fresh Pixel 4 USB IMU (only when no local
-    // MPU-6050 is present, preventing mid-flight jumps if phone camera is mounted at a tilt!)
-    ImuSample sample{};
-    bool have_valid_source = false;
-    if (sim_mode_) {
-        sample = step_sim_pendulum(dt_sec);
-        diag_.imu_source = ImuSource::kSim;
-        have_valid_source = true;
-    } else if (is_finite_sample(imu)) {
-        sample = imu;
-        local_imu_ever_seen_ = true;
-        diag_.imu_source = ImuSource::kLocalMpu6050;
-        have_valid_source = true;
-    } else if (!local_imu_ever_seen_ && build_phone_imu_sample(dt_sec, now_ms, sample)) {
-        diag_.imu_source = ImuSource::kPhoneUsb;
-        diag_.imu_sign_mismatch = false;
-        diag_.imu_axis_mismatch = false;
-        have_valid_source = true;
-    }
-
-    if (have_valid_source) {
-        consecutive_imu_errors_ = 0;
-        if (map_.invert_pitch) {
-            sample.accel_pitch_deg = -sample.accel_pitch_deg;
-            sample.gyro_pitch_rate_dps = -sample.gyro_pitch_rate_dps;
-        }
-        cached_imu_ = sample;
-        diag_.gravity_ok = (sample.accel_mag_g >= 0.65F && sample.accel_mag_g <= 1.35F);
-    } else {
-        ++consecutive_imu_errors_;
-        sample = cached_imu_;
-        diag_.gravity_ok = false;
-        if (consecutive_imu_errors_ > kMaxConsecutiveImuErrors) {
-            diag_.imu_source = ImuSource::kNone;
-        }
-    }
-    out.consecutive_imu_errors = consecutive_imu_errors_;
-
-    if (!filter_initialized_ || diag_.imu_source == ImuSource::kPhoneUsb) {
-        // Seed on first sample, or use Pixel 4's hardware-fused GAME_ROTATION_VECTOR pitch directly
-        pitch_deg_ = sample.accel_pitch_deg;
-        filter_initialized_ = true;
-    } else {
-        const float gyro_pred = pitch_deg_ + (sample.gyro_pitch_rate_dps * dt_sec);
-        pitch_deg_ = (cfg_.complementary_alpha * gyro_pred) +
-                     ((1.0F - cfg_.complementary_alpha) * sample.accel_pitch_deg);
-    }
-
-    if (!std::isfinite(pitch_deg_)) {
-        pitch_deg_ = 0.0F;
-        integral_term_ = 0.0F;
-        out.non_finite_fault = true;
-        out.drivers_enabled = false;
-        last_left_cmd_ = 0.0F;
-        last_right_cmd_ = 0.0F;
-        return out;
-    }
-
-    update_dual_imu_check();
-
-    out.pitch_deg = pitch_deg_;
-    out.pitch_rate_dps = sample.gyro_pitch_rate_dps;
-    out.yaw_rate_dps = sample.gyro_yaw_rate_dps;
-
-    if (drv_fault_active && !sim_mode_) {
-        diag_.drv_fault_latched = true;
-    }
-
-    // 1. Deadman switch check (250 ms heartbeat budget from Pixel 4 over USB)
-    const bool deadman_expired = !last_cmd_.armed || (now_ms < last_cmd_.timestamp_ms) ||
-                                 ((now_ms - last_cmd_.timestamp_ms) > kDeadmanTimeoutMs);
-    out.deadman_expired = deadman_expired;
-
-    // 2. Crash angle & prolonged IMU blindness safety cutoffs
-    if (std::fabs(pitch_deg_) > cfg_.crash_angle_deg) {
-        latched_crash_ = true;
-    }
-    out.crashed = latched_crash_;
-
-    if (deadman_expired || latched_crash_ || diag_.drv_fault_latched ||
-        consecutive_imu_errors_ > kMaxConsecutiveImuErrors) {
-        if (diag_.self_test_state == SelfTestState::kRunning) {
-            diag_.self_test_state = SelfTestState::kFailed;
-        }
-        integral_term_ = 0.0F;
-        out.drivers_enabled = false;
-        out.left_pwm = 0.0F;
-        out.right_pwm = 0.0F;
-        last_left_cmd_ = 0.0F;
-        last_right_cmd_ = 0.0F;
-        return out;
-    }
-
-    if (diag_.self_test_state == SelfTestState::kRunning) {
-        return run_self_test_tick(sample, drv_fault_active);
-    }
-
-    // 3. PID + Gyro-rate derivative (avoids setpoint derivative kick)
-    const float target_deg = cfg_.target_angle_deg + (last_cmd_.velocity * cfg_.max_tilt_deg);
-    const float error = pitch_deg_ - target_deg;
-
-    integral_term_ += cfg_.ki * error * dt_sec;
-    integral_term_ = clamp(integral_term_, -cfg_.integral_limit, cfg_.integral_limit);
-
-    const float pid_out =
-        (cfg_.kp * error) + integral_term_ + (cfg_.kd * sample.gyro_pitch_rate_dps);
-
-    // 4. Differential steering + yaw damping
-    const float turn_offset =
-        (last_cmd_.turn_rate * cfg_.turn_gain) - (sample.gyro_yaw_rate_dps * cfg_.yaw_damping);
-
-    float left = apply_deadband(pid_out + turn_offset, cfg_.min_power_visible);
-    float right = apply_deadband(pid_out - turn_offset, cfg_.min_power_visible);
-    apply_motor_mapping(left, right);
-
-    if (!std::isfinite(left) || !std::isfinite(right)) {
-        integral_term_ = 0.0F;
-        out.non_finite_fault = true;
-        out.drivers_enabled = false;
-        last_left_cmd_ = 0.0F;
-        last_right_cmd_ = 0.0F;
-        return out;
-    }
-
-    out.left_pwm = clamp(left, -100.0F, 100.0F);
-    out.right_pwm = clamp(right, -100.0F, 100.0F);
-    last_left_cmd_ = out.left_pwm;
-    last_right_cmd_ = out.right_pwm;
-    out.drivers_enabled = !sim_mode_;
-    return out;
-}
+*/
 
 float BalanceCore::clamp(float v, float lo, float hi) {
     if (v < lo) {
@@ -471,12 +361,7 @@ float BalanceCore::apply_deadband(float pwm, float min_visible) {
     return std::copysign(mag, pwm);
 }
 
-bool parse_usb_line(const char* line, uint64_t now_ms, BalanceCore& core, bool& out_is_ping,
-                    bool* out_is_diag) {
-    out_is_ping = false;
-    if (out_is_diag != nullptr) {
-        *out_is_diag = false;
-    }
+bool parse_usb_line(const char* line, uint64_t now_ms, BalanceCore& core) {
     if (line == nullptr) {
         return false;
     }
@@ -489,25 +374,13 @@ bool parse_usb_line(const char* line, uint64_t now_ms, BalanceCore& core, bool& 
         core.emergency_stop();
         return true;
     }
-    if (std::strcmp(line, "PING") == 0) {
-        out_is_ping = true;
-        return true;
-    }
-    if (std::strcmp(line, "DIAG") == 0) {
-        if (out_is_diag != nullptr) {
-            *out_is_diag = true;
-        }
-        return true;
-    }
-    if (std::strcmp(line, "SELFTEST") == 0) {
-        return core.start_self_test();
-    }
-    if (std::strncmp(line, "SIM,", 4) == 0) {
-        const char* cursor = line + 4;
-        bool enable = false;
-        if (!parse_next_bit(cursor, enable, true) || *cursor != '\0') {
-            return false;
-        }
+
+    /* NEXT ROUND (1.j, 1.k, 1.l, 1.m): PING, DIAG, SELFTEST, SIM, and MAP USB commands
+    if (std::strcmp(line, "PING") == 0) { out_is_ping = true; return true; }
+    if (std::strcmp(line, "DIAG") == 0) { if (out_is_diag != nullptr) *out_is_diag = true; return
+    true; } if (std::strcmp(line, "SELFTEST") == 0) { return core.start_self_test(); } if
+    (std::strncmp(line, "SIM,", 4) == 0) { const char* cursor = line + 4; bool enable = false; if
+    (!parse_next_bit(cursor, enable, true) || *cursor != '\0') return false;
         core.set_sim_mode(enable);
         return true;
     }
@@ -524,6 +397,8 @@ bool parse_usb_line(const char* line, uint64_t now_ms, BalanceCore& core, bool& 
         core.set_mapping(m);
         return true;
     }
+    */
+
     if (std::strncmp(line, "CMD,", 4) == 0) {
         const char* cursor = line + 4;
         float vel = 0.0F;

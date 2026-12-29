@@ -16,9 +16,7 @@ data class FlightSample(
     val rightPwm: Float,
     val crashed: Boolean,
     val imuErrors: Long,
-    val arX: Float,
-    val arZ: Float,
-    val hazardCells: Int,
+    // NEXT ROUND (3.a & 3.c): val arX: Float, val arZ: Float, val hazardCells: Int,
 )
 
 data class BlackboxSummary(
@@ -33,7 +31,7 @@ data class BlackboxSummary(
 
 /**
  * Thread-safe fixed-capacity flight recorder (~40s at 50 Hz) served over `GET /flight.csv`
- * and summarized in `GET /diag` so remote AI CLIs can inspect balance trials without ADB/SCP.
+ * and summarized in `GET /status` so remote AI CLIs can inspect balance trials without ADB/SCP.
  */
 class FlightBlackbox(private val capacity: Int = 2000) {
     private val ring = arrayOfNulls<FlightSample>(capacity)
@@ -46,9 +44,7 @@ class FlightBlackbox(private val capacity: Int = 2000) {
         armed: Boolean,
         telemetry: PicoTelemetry,
         phonePitchDeg: Float,
-        arX: Float = 0f,
-        arZ: Float = 0f,
-        hazardCells: Int = 0,
+        // NEXT ROUND (3.a & 3.c): arX: Float = 0f, arZ: Float = 0f, hazardCells: Int = 0,
     ) {
         ring[head] = FlightSample(
             timestampMs = timestampMs,
@@ -61,9 +57,6 @@ class FlightBlackbox(private val capacity: Int = 2000) {
             rightPwm = telemetry.rightPwm,
             crashed = telemetry.crashed,
             imuErrors = telemetry.imuErrors,
-            arX = arX,
-            arZ = arZ,
-            hazardCells = hazardCells,
         )
         head = (head + 1) % capacity
         if (size < capacity) size++
@@ -88,13 +81,13 @@ class FlightBlackbox(private val capacity: Int = 2000) {
 
     fun toCsv(): String {
         val rows = snapshot()
-        val sb = StringBuilder(rows.size * 72 + 96)
-        sb.append("t_ms,armed,pico_pitch,phone_pitch,pitch_rate,yaw_rate,left_pwm,right_pwm,crashed,imu_errors,ar_x,ar_z,hazards\n")
+        val sb = StringBuilder(rows.size * 64 + 80)
+        sb.append("t_ms,armed,pico_pitch,phone_pitch,pitch_rate,yaw_rate,left_pwm,right_pwm,crashed,imu_errors\n")
         for (r in rows) {
             sb.append(
                 String.format(
                     Locale.US,
-                    "%d,%d,%.2f,%.2f,%.2f,%.2f,%.1f,%.1f,%d,%d,%.3f,%.3f,%d\n",
+                    "%d,%d,%.2f,%.2f,%.2f,%.2f,%.1f,%.1f,%d,%d\n",
                     r.timestampMs,
                     if (r.armed) 1 else 0,
                     r.picoPitchDeg,
@@ -105,9 +98,6 @@ class FlightBlackbox(private val capacity: Int = 2000) {
                     r.rightPwm,
                     if (r.crashed) 1 else 0,
                     r.imuErrors,
-                    r.arX,
-                    r.arZ,
-                    r.hazardCells,
                 ),
             )
         }

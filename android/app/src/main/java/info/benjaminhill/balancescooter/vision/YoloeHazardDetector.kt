@@ -1,5 +1,6 @@
 package info.benjaminhill.balancescooter.vision
 
+/* NEXT ROUND (3.b): YOLOE-11s FP16 TFLite 4 Hz floor-hazard detector (preserved for Round 2)
 import android.content.Context
 import android.media.Image
 import android.os.SystemClock
@@ -153,3 +154,5 @@ class YoloeHazardDetector(
         )
     }
 }
+*/
+

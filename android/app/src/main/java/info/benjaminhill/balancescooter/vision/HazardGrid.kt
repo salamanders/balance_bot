@@ -1,5 +1,6 @@
 package info.benjaminhill.balancescooter.vision
 
+/* NEXT ROUND (3.c): 2D floor HazardGrid (10 cm occupancy cells, pinhole raycast, auto-stop & steer)
 import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.hypot
@@ -137,3 +138,5 @@ class HazardGrid(
     private fun unpackX(key: Long): Int = (key shr 32).toInt()
     private fun unpackZ(key: Long): Int = key.toInt()
 }
+*/
+

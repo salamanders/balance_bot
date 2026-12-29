@@ -11,8 +11,6 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import com.hoho.android.usbserial.driver.UsbSerialPort
 import com.hoho.android.usbserial.driver.UsbSerialProber
-import info.benjaminhill.balancescooter.protocol.MapSettings
-import info.benjaminhill.balancescooter.protocol.PicoDiagnostics
 import info.benjaminhill.balancescooter.protocol.PicoProtocol
 import info.benjaminhill.balancescooter.protocol.PicoTelemetry
 import info.benjaminhill.balancescooter.protocol.TuneSettings
@@ -30,8 +28,6 @@ import java.io.IOException
 
 /**
  * Low-latency (~1-2 ms) USB CDC serial link from Pixel 4 to Raspberry Pi Pico W.
- * - Registers a BroadcastReceiver so tapping "OK" on Android's USB dialog auto-connects.
- * - Performs all USB writes on Dispatchers.IO under [writeLock] so UI & HTTP threads never block or race.
  */
 class PicoUsbBridge(
     private val context: Context,
@@ -56,8 +52,10 @@ class PicoUsbBridge(
     private val _telemetry = MutableStateFlow(PicoTelemetry())
     val telemetry: StateFlow<PicoTelemetry> = _telemetry
 
+    /* NEXT ROUND (1.m / 2.f): Live hardware diagnostics stream from Pico W
     private val _diagnostics = MutableStateFlow(PicoDiagnostics())
     val diagnostics: StateFlow<PicoDiagnostics> = _diagnostics
+    */
 
     private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context, intent: Intent) {
@@ -132,7 +130,6 @@ class PicoUsbBridge(
             port = serialPort
             _connected.value = true
             startIoLoops(serialPort)
-            requestDiagnostics()
             _statusText.value = "Connected to Pico W"
             _statusText.value
         } catch (e: IOException) {
@@ -167,21 +164,12 @@ class PicoUsbBridge(
         enqueueControlLine(PicoProtocol.formatTune(tune.kp, tune.ki, tune.kd, tune.targetDeg, tune.minPwm))
     }
 
-    fun sendMapping(map: MapSettings) {
-        enqueueControlLine(PicoProtocol.formatMap(map))
-    }
-
-    fun sendSimMode(enabled: Boolean) {
-        enqueueControlLine(PicoProtocol.formatSim(enabled))
-    }
-
-    fun sendSelfTest() {
-        enqueueControlLine("SELFTEST\n")
-    }
-
-    fun requestDiagnostics() {
-        enqueueControlLine("DIAG\n")
-    }
+    /* NEXT ROUND (1.j, 1.k, 1.l, 1.m): MAP, SIM, SELFTEST, and DIAG USB commands
+    fun sendMapping(map: MapSettings) { enqueueControlLine(PicoProtocol.formatMap(map)) }
+    fun sendSimMode(enabled: Boolean) { enqueueControlLine(PicoProtocol.formatSim(enabled)) }
+    fun sendSelfTest() { enqueueControlLine("SELFTEST\n") }
+    fun requestDiagnostics() { enqueueControlLine("DIAG\n") }
+    */
 
     fun sendEmergencyStop() {
         scope.launch(Dispatchers.IO) {
@@ -232,9 +220,12 @@ class PicoUsbBridge(
                             sb.delete(0, nl + 1)
                             if (line.startsWith("TEL,")) {
                                 PicoProtocol.parseTelemetry(line)?.let { _telemetry.value = it }
-                            } else if (line.startsWith("DIAG,")) {
+                            }
+                            /* NEXT ROUND (1.m):
+                            else if (line.startsWith("DIAG,")) {
                                 PicoProtocol.parseDiagnostics(line)?.let { _diagnostics.value = it }
                             }
+                            */
                             nl = sb.indexOf('\n')
                         }
                     } else {
