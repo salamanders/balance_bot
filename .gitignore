@@ -624,3 +624,8 @@ __marimo__/
 pid_config.json
 flight_data.csv
 learning_state.json
+
+# Pico C++ & Android subproject rules
+pico/build*/
+!android/gradle/wrapper/gradle-wrapper.jar
+

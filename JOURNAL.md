@@ -198,5 +198,17 @@ When appending new entries to this file, use the following Markdown template:
   - Closed-loop crossover trigger synchronizes catch activation with the pendulum crossing vertical.
   - Remote agents can fetch raw CSVs, configurations, and automated blackbox analysis JSON via HTTP without SSH/SCP.
 * **Learning / Root Cause:** Decoupling open-loop actuation primitives from closed-loop PID updates prevents idle branch invariants (`hw.stop()`) from polluting transient state transitions, while real-time sensory gating eliminates blind time delays in cyber-physical actuation.
-* **Action / Rules Updated:** Maintained fail-fast initialization, watchdog heartbeats per tick, and conservative defaults for all newly introduced parameters.
+---
 
+### 2026-12-28 - Architectural Pivot: Pico W C++ 100 Hz Reflex + Pixel 4 USB / ARCore / YOLOE Brain
+* **Hypothesis / Goal:** Replace the Raspberry Pi + PiconZero Python control stack with a split real-time topology using on-hand inventory: a bare-metal **Raspberry Pi Pico W (C++)** dedicated exclusively to the deterministic 100 Hz balance reflex loop, paired over low-latency **USB CDC serial** with a **Google Pixel 4 (Kotlin)** providing living-room Deadman safety, IMU telemetry, ARCore 6-DoF VIO/Depth SLAM, and throttled YOLOE-11s floor-hazard avoidance.
+* **Experiment / What We Tried:**
+  1. Audited on-hand parts inventory spreadsheet (`19rEtde4pp06Y0vU_WHRO7xqqtgw1G_OAE0p9BN_HThE`) and archived the legacy Raspberry Pi Python codebase into `archive/python/` via `git mv` to preserve history.
+  2. Built `pico/` (`PICO_BOARD=pico_w`, C++20, `pico-sdk 2.1.1`): zero-allocation 100 Hz `BalanceCore` (`Kp=10.0, Ki=0.0, Kd=0.5`, gyro-rate derivative, stiction deadband feedforward, 100 kHz I2C0 MPU-6050 with transient EMI fault tolerance, 20 kHz DRV8833 PWM + `nSLEEP` hardware gate, 50° crash latch, and 250 ms USB heartbeat deadman cutoff). Verified with native host `ctest` and cross-compiled `balance_pico.uf2`.
+  3. Built `android/` (`minSdk 31`, `compileSdk 35` for Pixel 4): `PicoUsbBridge` (50 Hz `CMD` heartbeats + Pixel 4 pitch streaming), `DeadmanHttpServer` on port `8090` enforcing both continuous hold-to-arm heartbeats (1.5 s cutoff) and a 10 s trial budget, `ArCoreSessionHelper` (`DepthMode.AUTOMATIC`), `YoloeHazardDetector` (4 Hz `STRATEGY_KEEP_ONLY_LATEST`), and 2D `HazardGrid` reactive obstacle halting/steering.
+  4. Added `scripts/bootstrap_env.sh` and `.agents/environment.json` for repeatable headless builds (`make check`).
+* **Observations / Empirical Evidence:**
+  - Separating Tier 1 onto bare-metal RP2040 C++ eliminates GC/OS scheduling jitter even when Android ARCore and TFLite vision spike CPU/thermal load.
+  - 6x NiMH rechargeable AAs (7.2 V nominal, 8.4 V full) keep motor supply safely below DRV8833's 10.8 V limit while resisting sag under catch pulses better than alkalines.
+* **Learning / Root Cause:** High-level vision/SLAM (ARCore + YOLOE) and hard-real-time inverted-pendulum stabilization have incompatible latency distributions on a mobile OS; isolating the 100 Hz loop on a microcontroller linked over 1 ms USB CDC serial gives both deterministic stability and smartphone perception.
+* **Action / Rules Updated:** Preserved all `AGENTS.md` safety invariants (port-8090 Deadman switch, time-bounded trials, conservative PID defaults, and hardware `nSLEEP` motor disarm on disconnect/crash).
