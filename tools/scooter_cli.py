@@ -37,6 +37,8 @@ def _request(base_url: str, method: str, path: str, params: dict[str, object] | 
     except urllib.error.HTTPError as err:
         body = err.read().decode("utf-8", errors="replace").strip()
         raise SystemExit(f"HTTP {err.code} {err.reason}: {body}") from err
+    except urllib.error.URLError as err:
+        raise SystemExit(f"Connection failed ({url}): {err.reason}") from err
 
 
 def _print_json(raw: str) -> dict[str, object]:
@@ -75,7 +77,9 @@ def cmd_trial(base_url: str, duration_s: float, out_csv: str | None) -> int:
     start = time.monotonic()
     try:
         while (time.monotonic() - start) < capped:
-            _request(base_url, "POST", "/heartbeat")
+            status = json.loads(_request(base_url, "POST", "/heartbeat"))
+            if status.get("estop") or status.get("crashed"):
+                break
             time.sleep(0.25)
     finally:
         try:

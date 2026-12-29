@@ -138,16 +138,19 @@ class PicoUsbBridge(
             }
         return try {
             serialPort.open(connection)
+            port = serialPort
             serialPort.setParameters(115200, 8, UsbSerialPort.STOPBITS_1, UsbSerialPort.PARITY_NONE)
             serialPort.dtr = true
             serialPort.rts = true
-            port = serialPort
             connected.value = true
             startIoLoops(serialPort)
             statusText.value = "Connected to Pico W"
             statusText.value
         } catch (e: IOException) {
             Log.w(TAG, "USB open failed", e)
+            if (port == null) {
+                connection.close()
+            }
             disconnect()
             statusText.value = "USB open error: ${e.message}"
             statusText.value

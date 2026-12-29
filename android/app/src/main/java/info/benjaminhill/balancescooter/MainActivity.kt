@@ -90,6 +90,7 @@ class MainActivity :
     // Atomic immutable Pixel 4 IMU snapshot updated on PixelImuThread (prevents torn reads)
     private val latestImu = MutableStateFlow(ImuSample())
     private val safetyUi = MutableStateFlow(SafetyUiState())
+    private val deadmanUrlFlow = MutableStateFlow("http://pixel4.local:8090")
     private val rotMatrixBuf = FloatArray(9)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -170,7 +171,6 @@ class MainActivity :
             }
         }
 
-        val deadmanUrl = "http://${resolveWifiIp()}:8090"
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 val connected by usbBridge.connected.collectAsStateWithLifecycle()
@@ -178,6 +178,7 @@ class MainActivity :
                 val telemetry by usbBridge.telemetry.collectAsStateWithLifecycle()
                 val imu by latestImu.collectAsStateWithLifecycle()
                 val safety by safetyUi.collectAsStateWithLifecycle()
+                val deadmanUrl by deadmanUrlFlow.collectAsStateWithLifecycle()
                 Surface(modifier = Modifier.fillMaxSize()) {
                     ScooterDashboard(
                         deadmanUrl = deadmanUrl,
@@ -205,6 +206,7 @@ class MainActivity :
 
     override fun onResume() {
         super.onResume()
+        deadmanUrlFlow.value = "http://${resolveWifiIp()}:8090"
         val handler = imuHandler
         sensorManager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)?.let {
             sensorManager.registerListener(this, it, 10_000, handler)

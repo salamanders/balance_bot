@@ -322,3 +322,15 @@ When appending new entries to this file, use the following Markdown template:
 * **Learning / Root Cause:** Browser Deadman buttons built on `mouseup`/`touchend` silently stay armed across tab switches/screen locks, and `std::snprintf` returns the *untruncated* length—both are classic cyber-physical safety traps that compact guards eliminate.
 * **Action / Rules Updated:** Added truncation test in `test_balance_core.cpp` and switched CI to runner-native `sdkmanager`.
 ---
+
+### 2026-12-29 - Second Power-Wash Pass (USB Open Leak, Resume Wi-Fi URL, CLI Trial Early-Stop)
+* **Hypothesis / Goal:** Fix the remaining high-impact lifecycle/error-handling gaps without adding complexity.
+* **Experiment / What We Tried:**
+  1. **`PicoUsbBridge.kt` (`tryConnect`):** Assigned `port = serialPort` immediately after `serialPort.open(connection)` and closed `connection` if `open()` itself throws `IOException`, preventing leaked USB handles/FDs when `setParameters()` fails.
+  2. **`MainActivity.kt` (`onResume`):** Stored the Deadman URL in `deadmanUrlFlow` and refreshed it on `onResume()` so Wi-Fi IP changes after app launch show up on screen.
+  3. **`tools/scooter_cli.py` (`_request`, `cmd_trial`):** Caught `urllib.error.URLError` for clean offline error messages and stopped `cmd_trial` immediately when `/heartbeat` reports `estop` or `crashed`.
+* **Observations / Empirical Evidence:**
+  - `make cli-check` and `./gradlew ktlintCheck testDebugUnitTest assembleDebug --no-daemon` passed (`BUILD SUCCESSFUL` in 23s).
+* **Learning / Root Cause:** Assigning resource handles only *after* post-open configuration leaves `close()`/`disconnect()` blind when configuration throws.
+* **Action / Rules Updated:** None.
+---
