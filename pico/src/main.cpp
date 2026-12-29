@@ -65,7 +65,6 @@ constexpr uint kI2cSclPin = 5;    // GP5  -> MPU-6050 SCL
 constexpr uint8_t kMpu6050Addr = 0x68;
 constexpr uint kDrvFaultPin = 11; // GP11 -> DRV8833 FLT/nFAULT (LOW = UVLO/short/overtemp)
 constexpr uint32_t kI2cRecoverIntervalTicks = 50;
-constexpr float kRadToDeg = 57.2957795F;
 
 void setup_i2c_bus() {
     i2c_init(i2c0, 100 * 1000);
@@ -101,21 +100,22 @@ bool init_mpu6050(uint8_t& out_who_am_i) {
         return false;
     }
     out_who_am_i = who_val;
-    const uint8_t wake_cmd[2] = {0x6B, 0x00};
-    if (i2c_write_timeout_us(i2c0, kMpu6050Addr, wake_cmd, 2, false, 5000) != 2) {
+    const std::array<uint8_t, 2> wake_cmd = {0x6B, 0x00};
+    if (i2c_write_timeout_us(i2c0, kMpu6050Addr, wake_cmd.data(), wake_cmd.size(), false, 5000) !=
+        2) {
         return false;
     }
-    const uint8_t dlpf_cmd[2] = {0x1A, 0x03};
-    i2c_write_timeout_us(i2c0, kMpu6050Addr, dlpf_cmd, 2, false, 5000);
+    const std::array<uint8_t, 2> dlpf_cmd = {0x1A, 0x03};
+    i2c_write_timeout_us(i2c0, kMpu6050Addr, dlpf_cmd.data(), dlpf_cmd.size(), false, 5000);
     return true;
 }
 
 balance::ImuSample read_mpu6050(bool swap_xy_axes) {
     balance::ImuSample sample{};
     const uint8_t reg = 0x3B;
-    uint8_t buf[14] = {0};
+    std::array<uint8_t, 14> buf{};
     if (i2c_write_timeout_us(i2c0, kMpu6050Addr, &reg, 1, true, 2500) != 1 ||
-        i2c_read_timeout_us(i2c0, kMpu6050Addr, buf, 14, false, 3500) != 14) {
+        i2c_read_timeout_us(i2c0, kMpu6050Addr, buf.data(), buf.size(), false, 3500) != 14) {
         sample.valid = false;
         return sample;
     }
@@ -140,7 +140,8 @@ balance::ImuSample read_mpu6050(bool swap_xy_axes) {
     const float pitch_gyro_raw = swap_xy_axes ? static_cast<float>(gx) : static_cast<float>(gy);
     const float denom = std::sqrt((lat_g * lat_g) + (az_g * az_g));
 
-    sample.accel_pitch_deg = std::atan2(fwd_g, (denom > 1e-4F) ? denom : 1e-4F) * kRadToDeg;
+    sample.accel_pitch_deg =
+        std::atan2(fwd_g, (denom > 1e-4F) ? denom : 1e-4F) * balance::kRadToDeg;
     sample.gyro_pitch_rate_dps = pitch_gyro_raw / 131.0F;
     sample.gyro_yaw_rate_dps = static_cast<float>(gz) / 131.0F;
     sample.valid = true;
@@ -193,8 +194,9 @@ int main() {
             if (ch == '\n' || ch == '\r') {
                 if (!discard_line && line_len > 0) {
                     const uint64_t now_ms = to_ms_since_boot(get_absolute_time());
-                    balance::parse_usb_line(std::string_view{line_buf.data(), line_len}, now_ms,
-                                            core);
+                    // Malformed USB noise lines are intentionally dropped without side effects
+                    (void)balance::parse_usb_line(std::string_view{line_buf.data(), line_len},
+                                                  now_ms, core);
                 }
                 line_len = 0;
                 discard_line = false;

@@ -4,6 +4,8 @@ import info.benjaminhill.balancescooter.protocol.PicoTelemetry
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.sqrt
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
 
 data class FlightSample(
     val timestampMs: Long,
@@ -19,14 +21,15 @@ data class FlightSample(
     // NEXT ROUND (3.a & 3.c): val arX: Float, val arZ: Float, val hazardCells: Int,
 )
 
+@Serializable
 data class BlackboxSummary(
-    val totalSamples: Int,
-    val armedSamples: Int,
-    val maxAbsPitchDeg: Float,
-    val rmsArmedPitchDeg: Float,
-    val motorSaturationPct: Float,
-    val crashFrames: Int,
-    val maxImuErrors: Long,
+    @SerialName("samples") val totalSamples: Int = 0,
+    @SerialName("armed_samples") val armedSamples: Int = 0,
+    @SerialName("max_abs_pitch") val maxAbsPitchDeg: Float = 0f,
+    @SerialName("rms_pitch") val rmsArmedPitchDeg: Float = 0f,
+    @SerialName("motor_sat_pct") val motorSaturationPct: Float = 0f,
+    @SerialName("crashes") val crashFrames: Int = 0,
+    @SerialName("max_imu_errors") val maxImuErrors: Long = 0L,
 )
 
 /**
@@ -34,9 +37,7 @@ data class BlackboxSummary(
  * and summarized in `GET /status` so remote AI CLIs can inspect balance trials without ADB/SCP.
  */
 class FlightBlackbox(private val capacity: Int = 2000) {
-    private val ring = arrayOfNulls<FlightSample>(capacity)
-    private var head = 0
-    private var size = 0
+    private val ring = ArrayDeque<FlightSample>(capacity)
 
     @Synchronized
     fun record(
@@ -46,97 +47,75 @@ class FlightBlackbox(private val capacity: Int = 2000) {
         phonePitchDeg: Float,
         // NEXT ROUND (3.a & 3.c): arX: Float = 0f, arZ: Float = 0f, hazardCells: Int = 0,
     ) {
-        ring[head] = FlightSample(
-            timestampMs = timestampMs,
-            armed = armed,
-            picoPitchDeg = telemetry.pitchDeg,
-            phonePitchDeg = phonePitchDeg,
-            pitchRateDps = telemetry.pitchRateDps,
-            yawRateDps = telemetry.yawRateDps,
-            leftPwm = telemetry.leftPwm,
-            rightPwm = telemetry.rightPwm,
-            crashed = telemetry.crashed,
-            imuErrors = telemetry.imuErrors,
+        if (ring.size == capacity) {
+            ring.removeFirst()
+        }
+        ring.addLast(
+            FlightSample(
+                timestampMs = timestampMs,
+                armed = armed,
+                picoPitchDeg = telemetry.pitchDeg,
+                phonePitchDeg = phonePitchDeg,
+                pitchRateDps = telemetry.pitchRateDps,
+                yawRateDps = telemetry.yawRateDps,
+                leftPwm = telemetry.leftPwm,
+                rightPwm = telemetry.rightPwm,
+                crashed = telemetry.crashed,
+                imuErrors = telemetry.imuErrors,
+            ),
         )
-        head = (head + 1) % capacity
-        if (size < capacity) size++
     }
 
     @Synchronized
     fun clear() {
-        head = 0
-        size = 0
-        ring.fill(null)
+        ring.clear()
     }
 
     @Synchronized
-    fun snapshot(): List<FlightSample> {
-        val out = ArrayList<FlightSample>(size)
-        val start = if (size == capacity) head else 0
-        for (i in 0 until size) {
-            ring[(start + i) % capacity]?.let { out.add(it) }
-        }
-        return out
-    }
+    fun snapshot(): List<FlightSample> = ring.toList()
 
     fun toCsv(): String {
         val rows = snapshot()
-        val sb = StringBuilder(rows.size * 64 + 80)
-        sb.append("t_ms,armed,pico_pitch,phone_pitch,pitch_rate,yaw_rate,left_pwm,right_pwm,crashed,imu_errors\n")
-        for (r in rows) {
-            sb.append(
-                String.format(
-                    Locale.US,
-                    "%d,%d,%.2f,%.2f,%.2f,%.2f,%.1f,%.1f,%d,%d\n",
-                    r.timestampMs,
-                    if (r.armed) 1 else 0,
-                    r.picoPitchDeg,
-                    r.phonePitchDeg,
-                    r.pitchRateDps,
-                    r.yawRateDps,
-                    r.leftPwm,
-                    r.rightPwm,
-                    if (r.crashed) 1 else 0,
-                    r.imuErrors,
-                ),
-            )
+        return buildString(rows.size * 64 + 80) {
+            appendLine("t_ms,armed,pico_pitch,phone_pitch,pitch_rate,yaw_rate,left_pwm,right_pwm,crashed,imu_errors")
+            for (r in rows) {
+                append(
+                    String.format(
+                        Locale.US,
+                        "%d,%d,%.2f,%.2f,%.2f,%.2f,%.1f,%.1f,%d,%d\n",
+                        r.timestampMs,
+                        if (r.armed) 1 else 0,
+                        r.picoPitchDeg,
+                        r.phonePitchDeg,
+                        r.pitchRateDps,
+                        r.yawRateDps,
+                        r.leftPwm,
+                        r.rightPwm,
+                        if (r.crashed) 1 else 0,
+                        r.imuErrors,
+                    ),
+                )
+            }
         }
-        return sb.toString()
     }
 
     fun summarize(): BlackboxSummary {
         val rows = snapshot()
-        if (rows.isEmpty()) {
-            return BlackboxSummary(0, 0, 0f, 0f, 0f, 0, 0L)
-        }
-        var armedCount = 0
-        var sumSqPitch = 0.0
-        var maxAbsPitch = 0f
-        var saturated = 0
-        var crashes = 0
-        var maxImuErr = 0L
+        if (rows.isEmpty()) return BlackboxSummary()
 
-        for (r in rows) {
-            val ap = abs(r.picoPitchDeg)
-            if (ap > maxAbsPitch) maxAbsPitch = ap
-            if (r.crashed) crashes++
-            if (r.imuErrors > maxImuErr) maxImuErr = r.imuErrors
-            if (r.armed) {
-                armedCount++
-                sumSqPitch += (r.picoPitchDeg * r.picoPitchDeg).toDouble()
-                if (abs(r.leftPwm) >= 98f || abs(r.rightPwm) >= 98f) saturated++
-            }
-        }
-        val rms = if (armedCount > 0) sqrt(sumSqPitch / armedCount).toFloat() else 0f
-        val satPct = if (armedCount > 0) (100f * saturated) / armedCount else 0f
+        val armedRows = rows.filter { it.armed }
+        val armedCount = armedRows.size
+        val sumSqPitch = armedRows.sumOf { (it.picoPitchDeg * it.picoPitchDeg).toDouble() }
+        val saturated = armedRows.count { abs(it.leftPwm) >= 98f || abs(it.rightPwm) >= 98f }
+
         return BlackboxSummary(
             totalSamples = rows.size,
             armedSamples = armedCount,
-            maxAbsPitchDeg = maxAbsPitch,
-            rmsArmedPitchDeg = rms,
-            motorSaturationPct = satPct,
-            crashFrames = crashes,
-            maxImuErrors = maxImuErr,
+            maxAbsPitchDeg = rows.maxOf { abs(it.picoPitchDeg) },
+            rmsArmedPitchDeg = if (armedCount > 0) sqrt(sumSqPitch / armedCount).toFloat() else 0f,
+            motorSaturationPct = if (armedCount > 0) (100f * saturated) / armedCount else 0f,
+            crashFrames = rows.count { it.crashed },
+            maxImuErrors = rows.maxOf { it.imuErrors },
         )
     }
 }

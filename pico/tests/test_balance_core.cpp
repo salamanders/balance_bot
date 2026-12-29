@@ -147,7 +147,7 @@ void test_phone_usb_pendulum_sim_stabilizes() {
         }
         const auto out = core.step(kDt, now_ms);
         const float wheel_cmd = 0.5F * (out.left_pwm + out.right_pwm);
-        const float theta_rad = theta_deg * (3.14159265F / 180.0F);
+        const float theta_rad = theta_deg * balance::kDegToRad;
         const float alpha_dps2 =
             (120.0F * std::sin(theta_rad)) - (8.0F * wheel_cmd) - (0.6F * omega_dps);
         omega_dps += alpha_dps2 * kDt;

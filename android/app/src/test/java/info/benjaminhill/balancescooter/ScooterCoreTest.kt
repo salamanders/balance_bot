@@ -4,14 +4,20 @@ import info.benjaminhill.balancescooter.protocol.PhoneImuMath
 import info.benjaminhill.balancescooter.protocol.PicoProtocol
 import info.benjaminhill.balancescooter.protocol.PicoTelemetry
 import info.benjaminhill.balancescooter.protocol.SafetyGate
+import info.benjaminhill.balancescooter.protocol.TuneSettings
+import info.benjaminhill.balancescooter.safety.BlackboxSummary
+import info.benjaminhill.balancescooter.safety.DeadmanHttpServer
 import info.benjaminhill.balancescooter.safety.FlightBlackbox
+import info.benjaminhill.balancescooter.safety.StatusResponse
+import kotlin.math.cos
+import kotlin.math.sin
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import kotlin.math.cos
-import kotlin.math.sin
 
 class ScooterCoreTest {
     @Test
@@ -28,7 +34,7 @@ class ScooterCoreTest {
 
     @Test
     fun safetyGateEnforcesDeadmanAndTrialBudget() {
-        val gate = SafetyGate(deadmanTimeoutMs = 500L, maxTrialDurationMs = 4_000L)
+        val gate = SafetyGate(deadmanTimeout = 500.milliseconds, maxTrialDuration = 4.seconds)
         assertFalse(gate.isArmed(0L))
 
         gate.receiveHeartbeat(1_000L)
@@ -65,11 +71,37 @@ class ScooterCoreTest {
                 phonePitchDeg = i * 2.1f,
             )
         }
+        assertEquals(listOf(40L, 60L, 80L), bb.snapshot().map { it.timestampMs })
         val summary = bb.summarize()
         assertEquals(3, summary.totalSamples)
         assertEquals(8f, summary.maxAbsPitchDeg, 1e-3f)
         assertTrue(summary.motorSaturationPct > 30f)
         assertEquals(5, bb.toCsv().lines().size)
+    }
+
+    @Test
+    fun statusResponseSerializationPreservesDefaultsAndSnakeCase() {
+        val original = StatusResponse(
+            armed = true,
+            estop = false,
+            remainingSec = 8.5f,
+            usb = true,
+            pitch = -1.25f,
+            phonePitch = -1.20f,
+            leftPwm = 22.0f,
+            rightPwm = 22.0f,
+            crashed = false,
+            tune = TuneSettings(), // default ki = 0.0f must still be emitted
+            blackbox = BlackboxSummary(totalSamples = 12, rmsArmedPitchDeg = 1.4f, maxAbsPitchDeg = 3.1f),
+        )
+        val raw = DeadmanHttpServer.encodeStatusJson(original)
+        assertTrue(raw.contains("\"remaining_s\":"))
+        assertTrue(raw.contains("\"target_deg\":0.0"))
+        assertTrue(raw.contains("\"ki\":0.0"))
+        assertTrue(raw.contains("\"samples\":12"))
+
+        val decoded = DeadmanHttpServer.json.decodeFromString<StatusResponse>(raw)
+        assertEquals(original, decoded)
     }
 
     @Test

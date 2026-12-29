@@ -9,7 +9,7 @@ namespace balance {
 
 namespace {
 
-std::optional<std::string_view> consume_token(std::string_view& sv) {
+[[nodiscard]] std::optional<std::string_view> consume_token(std::string_view& sv) noexcept {
     if (sv.empty()) {
         return std::nullopt;
     }
@@ -24,7 +24,7 @@ std::optional<std::string_view> consume_token(std::string_view& sv) {
     return tok;
 }
 
-std::optional<float> consume_float(std::string_view& sv) {
+[[nodiscard]] std::optional<float> consume_float(std::string_view& sv) noexcept {
     const auto tok = consume_token(sv);
     if (!tok || tok->empty()) {
         return std::nullopt;
@@ -45,7 +45,7 @@ std::optional<float> consume_float(std::string_view& sv) {
     return val;
 }
 
-std::optional<bool> consume_bit(std::string_view& sv) {
+[[nodiscard]] std::optional<bool> consume_bit(std::string_view& sv) noexcept {
     const auto tok = consume_token(sv);
     if (!tok || tok->size() != 1) {
         return std::nullopt;
@@ -61,9 +61,10 @@ std::optional<bool> consume_bit(std::string_view& sv) {
 
 } // namespace
 
-BalanceCore::BalanceCore(const PidConfig& cfg) : cfg_(is_valid_config(cfg) ? cfg : PidConfig{}) {}
+BalanceCore::BalanceCore(const PidConfig& cfg) noexcept
+    : cfg_(is_valid_config(cfg) ? cfg : PidConfig{}) {}
 
-void BalanceCore::reset() {
+void BalanceCore::reset() noexcept {
     integral_term_ = 0.0F;
     latched_crash_ = false;
     pitch_deg_ = 0.0F;
@@ -75,7 +76,7 @@ void BalanceCore::reset() {
     derived_phone_rate_dps_ = 0.0F;
 }
 
-bool BalanceCore::is_valid_config(const PidConfig& cfg) {
+bool BalanceCore::is_valid_config(const PidConfig& cfg) noexcept {
     return std::isfinite(cfg.kp) && std::isfinite(cfg.ki) && std::isfinite(cfg.kd) &&
            std::isfinite(cfg.target_angle_deg) && std::isfinite(cfg.integral_limit) &&
            std::isfinite(cfg.min_power_visible) && std::isfinite(cfg.crash_angle_deg) &&
@@ -84,7 +85,7 @@ bool BalanceCore::is_valid_config(const PidConfig& cfg) {
            cfg.crash_angle_deg > 10.0F && cfg.crash_angle_deg <= 80.0F;
 }
 
-bool BalanceCore::set_config(const PidConfig& cfg) {
+bool BalanceCore::set_config(const PidConfig& cfg) noexcept {
     if (!is_valid_config(cfg)) {
         return false;
     }
@@ -93,7 +94,7 @@ bool BalanceCore::set_config(const PidConfig& cfg) {
     return true;
 }
 
-bool BalanceCore::apply_command(const HostCommand& cmd) {
+bool BalanceCore::apply_command(const HostCommand& cmd) noexcept {
     if (!std::isfinite(cmd.velocity) || !std::isfinite(cmd.turn_rate) ||
         (cmd.has_phone_imu && !std::isfinite(cmd.phone_pitch_deg)) ||
         (cmd.has_phone_rates &&
@@ -126,15 +127,15 @@ bool BalanceCore::apply_command(const HostCommand& cmd) {
     return true;
 }
 
-void BalanceCore::emergency_stop() {
+void BalanceCore::emergency_stop() noexcept {
     last_cmd_.armed = false;
     last_cmd_.velocity = 0.0F;
     last_cmd_.turn_rate = 0.0F;
     integral_term_ = 0.0F;
 }
 
-std::optional<BalanceCore::PhoneImuReading> BalanceCore::read_fresh_phone_imu(float dt_sec,
-                                                                              uint64_t now_ms) {
+std::optional<BalanceCore::PhoneImuReading>
+BalanceCore::read_fresh_phone_imu(float dt_sec, uint64_t now_ms) noexcept {
     if (!last_cmd_.has_phone_imu || !has_prev_phone_pitch_ || now_ms < last_phone_packet_ms_ ||
         (now_ms - last_phone_packet_ms_) > kMaxPhoneImuAgeMs) {
         return std::nullopt;
@@ -151,7 +152,7 @@ std::optional<BalanceCore::PhoneImuReading> BalanceCore::read_fresh_phone_imu(fl
     };
 }
 
-ReflexOutput BalanceCore::step(float dt_sec, uint64_t now_ms) {
+ReflexOutput BalanceCore::step(float dt_sec, uint64_t now_ms) noexcept {
     ReflexOutput out{};
     if (!std::isfinite(dt_sec) || dt_sec <= 0.0F || dt_sec > 0.25F) {
         dt_sec = 0.01F;
@@ -240,7 +241,7 @@ ImuSample BalanceCore::step_sim_pendulum(float dt_sec) {
 
     const float avg_pwm = 0.5F * (last_left_cmd_ + last_right_cmd_);
     const float diff_pwm = 0.5F * (last_left_cmd_ - last_right_cmd_);
-    const float theta_rad = sim_theta_deg_ * (3.14159265F / 180.0F);
+    const float theta_rad = sim_theta_deg_ * kDegToRad;
     const float alpha = (kGravityAccel * std::sin(theta_rad)) - (kMotorAuthority * avg_pwm) -
                         (kFrictionDamp * sim_omega_dps_);
 
@@ -350,7 +351,7 @@ ReflexOutput BalanceCore::run_self_test_tick(const ImuSample& sample, bool drv_f
 }
 */
 
-float BalanceCore::apply_deadband(float pwm, float min_visible) {
+float BalanceCore::apply_deadband(float pwm, float min_visible) noexcept {
     if (min_visible <= 0.0F || std::fabs(pwm) < 0.05F) {
         return pwm;
     }
@@ -358,7 +359,7 @@ float BalanceCore::apply_deadband(float pwm, float min_visible) {
     return std::copysign(mag, pwm);
 }
 
-bool parse_usb_line(std::string_view line, uint64_t now_ms, BalanceCore& core) {
+bool parse_usb_line(std::string_view line, uint64_t now_ms, BalanceCore& core) noexcept {
     if (line.empty() || line.size() >= BalanceCore::kMaxUsbLineBytes || line.ends_with(',')) {
         return false;
     }

@@ -2,6 +2,10 @@ package info.benjaminhill.balancescooter.protocol
 
 import java.util.Locale
 import kotlin.math.atan2
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
 
 data class PicoTelemetry(
     val pitchDeg: Float = 0f,
@@ -14,12 +18,13 @@ data class PicoTelemetry(
     val imuErrors: Long = 0L,
 )
 
+@Serializable
 data class TuneSettings(
     val kp: Float = 10.0f,
     val ki: Float = 0.0f,
     val kd: Float = 0.5f,
-    val targetDeg: Float = 0.0f,
-    val minPwm: Float = 18.0f,
+    @SerialName("target_deg") val targetDeg: Float = 0.0f,
+    @SerialName("min_pwm") val minPwm: Float = 18.0f,
 )
 
 /* NEXT ROUND (1.h-1.m, 2.f, 4.b.5-6): PicoDiagnostics & MapSettings preserved for Round 2
@@ -210,13 +215,16 @@ object PicoProtocol {
 
 /**
  * Enforces both living-room safety rules from AGENTS.md:
- * 1. Continuous Deadman heartbeat (expires after [deadmanTimeoutMs]).
- * 2. Hard experiment time bound ([maxTrialDurationMs]) per armed trial.
+ * 1. Continuous Deadman heartbeat (expires after [deadmanTimeout]).
+ * 2. Hard experiment time bound ([maxTrialDuration]) per armed trial.
  */
 class SafetyGate(
-    private val deadmanTimeoutMs: Long = 1500L,
-    private val maxTrialDurationMs: Long = 10_000L,
+    deadmanTimeout: Duration = 1.5.seconds,
+    maxTrialDuration: Duration = 10.seconds,
 ) {
+    private val deadmanTimeoutMs: Long = deadmanTimeout.inWholeMilliseconds
+    private val maxTrialDurationMs: Long = maxTrialDuration.inWholeMilliseconds
+
     @Volatile var estopLatched: Boolean = false
         private set
 

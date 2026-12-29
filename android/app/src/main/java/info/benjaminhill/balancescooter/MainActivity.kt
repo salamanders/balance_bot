@@ -11,6 +11,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
 import android.os.SystemClock
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Arrangement
@@ -37,6 +38,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
+import fi.iki.elonen.NanoHTTPD
 import info.benjaminhill.balancescooter.protocol.PhoneImuMath
 import info.benjaminhill.balancescooter.protocol.PicoTelemetry
 import info.benjaminhill.balancescooter.protocol.SafetyGate
@@ -45,14 +47,17 @@ import info.benjaminhill.balancescooter.safety.DeadmanHttpServer
 import info.benjaminhill.balancescooter.safety.FlightBlackbox
 import info.benjaminhill.balancescooter.safety.ScooterSnapshot
 import info.benjaminhill.balancescooter.usb.PicoUsbBridge
+import java.io.IOException
+import java.util.Locale
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.util.Locale
 
 class MainActivity : ComponentActivity(), SensorEventListener {
-    private val safetyGate = SafetyGate(deadmanTimeoutMs = 1500L, maxTrialDurationMs = 10_000L)
+    private val safetyGate = SafetyGate(deadmanTimeout = 1.5.seconds, maxTrialDuration = 10.seconds)
     private val blackbox = FlightBlackbox(capacity = 2000)
 
     private lateinit var usbBridge: PicoUsbBridge
@@ -109,7 +114,13 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 usbBridge.sendTune(updated)
             },
             onImmediateStop = { usbBridge.sendEmergencyStop() },
-        ).also { runCatching { it.start() } }
+        ).also { server ->
+            try {
+                server.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
+            } catch (e: IOException) {
+                Log.e("MainActivity", "Failed to bind Deadman HTTP server on :8090", e)
+            }
+        }
 
         // 100 Hz low-jitter background command + Phone-IMU stream to Pico W
         lifecycleScope.launch(Dispatchers.Default) {
@@ -140,7 +151,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                         phonePitchDeg = pitch,
                     )
                 }
-                delay(10L)
+                delay(10.milliseconds)
             }
         }
 
@@ -151,7 +162,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 armedUi = safetyGate.isArmed(now)
                 remainingSecUi = safetyGate.remainingBudgetSec(now)
                 phonePitchUi = latestPhonePitchDeg
-                delay(40L)
+                delay(40.milliseconds)
             }
         }
 

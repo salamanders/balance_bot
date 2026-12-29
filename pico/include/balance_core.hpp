@@ -2,10 +2,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <numbers>
 #include <optional>
 #include <string_view>
 
 namespace balance {
+
+inline constexpr float kDegToRad = std::numbers::pi_v<float> / 180.0F;
+inline constexpr float kRadToDeg = 180.0F / std::numbers::pi_v<float>;
 
 struct PidConfig {
     float kp = 10.0F; // Conservative baseline per AGENTS.md
@@ -111,27 +115,27 @@ class BalanceCore {
     static_assert(kMaxUsbLineBytes >= 32 && kMaxUsbLineBytes <= 512,
                   "USB line buffer must fit commands without unbounded memory");
 
-    explicit BalanceCore(const PidConfig& cfg = PidConfig{});
+    explicit BalanceCore(const PidConfig& cfg = PidConfig{}) noexcept;
 
-    void reset();
-    bool set_config(const PidConfig& cfg);
-    const PidConfig& config() const { return cfg_; }
+    void reset() noexcept;
+    [[nodiscard]] bool set_config(const PidConfig& cfg) noexcept;
+    [[nodiscard]] const PidConfig& config() const noexcept { return cfg_; }
 
-    bool apply_command(const HostCommand& cmd);
-    void emergency_stop();
+    [[nodiscard]] bool apply_command(const HostCommand& cmd) noexcept;
+    void emergency_stop() noexcept;
 
     // Round-1 MVP deterministic 100 Hz step driven by Pixel 4 USB IMU stream (no heap, NaN-safe).
-    ReflexOutput step(float dt_sec, uint64_t now_ms);
+    [[nodiscard]] ReflexOutput step(float dt_sec, uint64_t now_ms) noexcept;
 
     /* NEXT ROUND (1.h - 1.m): HardwareMapping, SIM mode, SELFTEST, and local MPU-6050 step APIs
-    void set_mapping(const HardwareMapping& map) { map_ = map; }
-    const HardwareMapping& mapping() const { return map_; }
-    void set_sim_mode(bool enabled);
-    bool sim_mode() const { return sim_mode_; }
-    bool start_self_test();
-    const DiagnosticsReport& diagnostics() const { return diag_; }
-    ReflexOutput step(const ImuSample& imu, float dt_sec, uint64_t now_ms,
-                      bool drv_fault_active = false);
+    void set_mapping(const HardwareMapping& map) noexcept { map_ = map; }
+    [[nodiscard]] const HardwareMapping& mapping() const noexcept { return map_; }
+    void set_sim_mode(bool enabled) noexcept;
+    [[nodiscard]] bool sim_mode() const noexcept { return sim_mode_; }
+    [[nodiscard]] bool start_self_test() noexcept;
+    [[nodiscard]] const DiagnosticsReport& diagnostics() const noexcept { return diag_; }
+    [[nodiscard]] ReflexOutput step(const ImuSample& imu, float dt_sec, uint64_t now_ms,
+                                    bool drv_fault_active = false) noexcept;
     */
 
   private:
@@ -141,10 +145,11 @@ class BalanceCore {
         float yaw_rate_dps = 0.0F;
     };
 
-    static float apply_deadband(float pwm, float min_visible);
-    static bool is_valid_config(const PidConfig& cfg);
+    [[nodiscard]] static float apply_deadband(float pwm, float min_visible) noexcept;
+    [[nodiscard]] static bool is_valid_config(const PidConfig& cfg) noexcept;
 
-    std::optional<PhoneImuReading> read_fresh_phone_imu(float dt_sec, uint64_t now_ms);
+    [[nodiscard]] std::optional<PhoneImuReading> read_fresh_phone_imu(float dt_sec,
+                                                                      uint64_t now_ms) noexcept;
 
     PidConfig cfg_;
     HostCommand last_cmd_{};
@@ -168,8 +173,9 @@ class BalanceCore {
 //   CMD,<vel>,<turn>,<armed>,<phone_pitch>[,<phone_pitch_rate>,<phone_yaw_rate>]
 //   TUNE,<kp>,<ki>,<kd>[,<target_deg>[,<min_pwm>]]
 //   STOP
-bool parse_usb_line(std::string_view line, uint64_t now_ms, BalanceCore& core);
-inline bool parse_usb_line(std::nullptr_t, uint64_t, BalanceCore&) {
+[[nodiscard]] bool parse_usb_line(std::string_view line, uint64_t now_ms,
+                                  BalanceCore& core) noexcept;
+[[nodiscard]] inline bool parse_usb_line(std::nullptr_t, uint64_t, BalanceCore&) noexcept {
     return false;
 }
 

@@ -1,16 +1,14 @@
 package info.benjaminhill.balancescooter.safety
 
 import android.os.SystemClock
+import fi.iki.elonen.NanoHTTPD
 import info.benjaminhill.balancescooter.protocol.PicoTelemetry
 import info.benjaminhill.balancescooter.protocol.SafetyGate
 import info.benjaminhill.balancescooter.protocol.TuneSettings
-import java.io.BufferedReader
-import java.io.InputStreamReader
-import java.net.ServerSocket
-import java.net.Socket
-import java.util.Locale
-import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 data class ScooterSnapshot(
     val usbConnected: Boolean,
@@ -25,6 +23,21 @@ data class ScooterSnapshot(
     val map: MapSettings,
     val diagnostics: PicoDiagnostics,
     */
+)
+
+@Serializable
+data class StatusResponse(
+    val armed: Boolean,
+    val estop: Boolean,
+    @SerialName("remaining_s") val remainingSec: Float,
+    val usb: Boolean,
+    val pitch: Float,
+    @SerialName("phone_pitch") val phonePitch: Float,
+    @SerialName("left_pwm") val leftPwm: Float,
+    @SerialName("right_pwm") val rightPwm: Float,
+    val crashed: Boolean,
+    val tune: TuneSettings,
+    val blackbox: BlackboxSummary,
 )
 
 /**
@@ -42,166 +55,129 @@ data class ScooterSnapshot(
  * - `POST /tune?kp=&ki=&kd=&target=&min_pwm=` -> Live-update Pico PID without reflashing
  */
 class DeadmanHttpServer(
-    private val port: Int = 8090,
+    port: Int = 8090,
     private val safetyGate: SafetyGate,
     private val blackbox: FlightBlackbox,
     private val snapshotProvider: () -> ScooterSnapshot,
     private val onTuneRequest: (TuneSettings) -> Unit,
     private val onImmediateStop: () -> Unit,
-) : AutoCloseable {
-    private val running = AtomicBoolean(false)
-    private var serverSocket: ServerSocket? = null
-    private val pool = Executors.newCachedThreadPool()
+) : NanoHTTPD(port), AutoCloseable {
 
-    fun start() {
-        if (!running.compareAndSet(false, true)) return
-        val socket = ServerSocket(port)
-        serverSocket = socket
-        pool.execute {
-            while (running.get()) {
-                val client = runCatching { socket.accept() }.getOrNull() ?: break
-                pool.execute { handleClient(client) }
+    override fun serve(session: IHTTPSession): Response {
+        val path = session.uri
+        val now = SystemClock.elapsedRealtime()
+
+        // Kotlin 2.2/2.5 guard conditions in `when` keep HTTP routing flat and readable
+        return when (session.method) {
+            Method.GET if path == "/" ->
+                newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", HTML_UI)
+            Method.GET if path == "/flight.csv" ->
+                newFixedLengthResponse(Response.Status.OK, "text/csv; charset=utf-8", blackbox.toCsv())
+            Method.POST if path == "/flight/clear" -> {
+                blackbox.clear()
+                jsonOk(statusJson(now))
             }
-        }
-    }
-
-    private fun handleClient(client: Socket) {
-        client.use { sock ->
-            sock.soTimeout = 2000
-            val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))
-            val requestLine = reader.readLine() ?: return
-            val parts = requestLine.split(' ')
-            if (parts.size < 2) return
-            val method = parts[0]
-            val fullPath = parts[1]
-            val path = fullPath.substringBefore('?')
-            val params = parseQuery(fullPath.substringAfter('?', ""))
-
-            val now = SystemClock.elapsedRealtime()
-            val (contentType, body) = when {
-                method == "GET" && path == "/" -> "text/html; charset=utf-8" to HTML_UI
-                method == "GET" && path == "/flight.csv" -> "text/csv; charset=utf-8" to blackbox.toCsv()
-                method == "POST" && path == "/flight/clear" -> {
-                    blackbox.clear()
-                    "application/json" to statusJson(now)
-                }
-                method == "POST" && path == "/heartbeat" -> {
+            Method.POST if path == "/heartbeat" -> {
+                safetyGate.receiveHeartbeat(now)
+                jsonOk(statusJson(now))
+            }
+            Method.POST if path == "/release" -> {
+                safetyGate.release()
+                onImmediateStop()
+                jsonOk(statusJson(now))
+            }
+            Method.POST if path == "/estop" -> {
+                safetyGate.triggerEstop()
+                onImmediateStop()
+                jsonOk(statusJson(now))
+            }
+            Method.POST if path == "/reset_estop" -> {
+                safetyGate.resetEstop()
+                jsonOk(statusJson(now))
+            }
+            Method.POST if path == "/tune" -> {
+                val cur = snapshotProvider().tune
+                val updated = TuneSettings(
+                    kp = session.floatParam("kp") ?: cur.kp,
+                    ki = session.floatParam("ki") ?: cur.ki,
+                    kd = session.floatParam("kd") ?: cur.kd,
+                    targetDeg = session.floatParam("target") ?: cur.targetDeg,
+                    minPwm = session.floatParam("min_pwm") ?: cur.minPwm,
+                )
+                onTuneRequest(updated)
+                jsonOk(statusJson(now))
+            }
+            /* NEXT ROUND (4.b.4, 4.b.5, 4.b.6): /drive, /diag, /map, /sim, and /selftest endpoints
+            Method.GET if path == "/diag" -> jsonOk(diagJson(now))
+            Method.POST if path == "/drive" -> {
+                val v = session.floatParam("v") ?: 0f
+                val t = session.floatParam("t") ?: 0f
+                onDriveRequest(v, t)
+                jsonOk(statusJson(now))
+            }
+            Method.POST if path == "/map" -> {
+                val updated = MapSettings(
+                    invertPitch = session.param("inv_pitch") == "1",
+                    swapXy = session.param("swap_xy") == "1",
+                    invertLeft = session.param("inv_l") == "1",
+                    invertRight = session.param("inv_r") == "1",
+                    swapLeftRight = session.param("swap_lr") == "1",
+                )
+                onMapRequest(updated)
+                jsonOk(diagJson(now))
+            }
+            Method.POST if path == "/sim" -> {
+                onSimRequest(session.param("enable") == "1")
+                jsonOk(diagJson(now))
+            }
+            Method.POST if path == "/selftest" -> {
+                if (session.param("confirm") == "1") {
                     safetyGate.receiveHeartbeat(now)
-                    "application/json" to statusJson(now)
+                    onSelfTestRequest()
                 }
-                method == "POST" && path == "/release" -> {
-                    safetyGate.release()
-                    onImmediateStop()
-                    "application/json" to statusJson(now)
-                }
-                method == "POST" && path == "/estop" -> {
-                    safetyGate.triggerEstop()
-                    onImmediateStop()
-                    "application/json" to statusJson(now)
-                }
-                method == "POST" && path == "/reset_estop" -> {
-                    safetyGate.resetEstop()
-                    "application/json" to statusJson(now)
-                }
-                method == "POST" && path == "/tune" -> {
-                    val cur = snapshotProvider().tune
-                    val updated = TuneSettings(
-                        kp = params["kp"]?.toFloatOrNull() ?: cur.kp,
-                        ki = params["ki"]?.toFloatOrNull() ?: cur.ki,
-                        kd = params["kd"]?.toFloatOrNull() ?: cur.kd,
-                        targetDeg = params["target"]?.toFloatOrNull() ?: cur.targetDeg,
-                        minPwm = params["min_pwm"]?.toFloatOrNull() ?: cur.minPwm,
-                    )
-                    onTuneRequest(updated)
-                    "application/json" to statusJson(now)
-                }
-                /* NEXT ROUND (4.b.4, 4.b.5, 4.b.6): /drive, /diag, /map, /sim, and /selftest endpoints
-                method == "GET" && path == "/diag" -> "application/json" to diagJson(now)
-                method == "POST" && path == "/drive" -> {
-                    val v = params["v"]?.toFloatOrNull() ?: 0f
-                    val t = params["t"]?.toFloatOrNull() ?: 0f
-                    onDriveRequest(v, t)
-                    "application/json" to statusJson(now)
-                method == "POST" && path == "/map" -> {
-                    val cur = snapshotProvider().map
-                    val updated = MapSettings(
-                        invertPitch = params["inv_pitch"] == "1",
-                        swapXy = params["swap_xy"] == "1",
-                        invertLeft = params["inv_l"] == "1",
-                        invertRight = params["inv_r"] == "1",
-                        swapLeftRight = params["swap_lr"] == "1",
-                    )
-                    onMapRequest(updated)
-                    "application/json" to diagJson(now)
-                }
-                method == "POST" && path == "/sim" -> {
-                    onSimRequest(params["enable"] == "1")
-                    "application/json" to diagJson(now)
-                }
-                method == "POST" && path == "/selftest" -> {
-                    if (params["confirm"] == "1") {
-                        safetyGate.receiveHeartbeat(now)
-                        onSelfTestRequest()
-                    }
-                    "application/json" to diagJson(now)
-                }
-                */
-                else -> "application/json" to statusJson(now)
+                jsonOk(diagJson(now))
             }
-
-            val bytes = body.toByteArray(Charsets.UTF_8)
-            val header = "HTTP/1.1 200 OK\r\n" +
-                "Content-Type: $contentType\r\n" +
-                "Content-Length: ${bytes.size}\r\n" +
-                "Connection: close\r\n\r\n"
-            val out = sock.getOutputStream()
-            out.write(header.toByteArray(Charsets.US_ASCII))
-            out.write(bytes)
-            out.flush()
+            */
+            else -> jsonOk(statusJson(now))
         }
     }
 
-    private fun statusJson(nowMs: Long): String {
+    internal fun buildStatusResponse(nowMs: Long): StatusResponse {
         val snap = snapshotProvider()
         val tel = snap.telemetry
-        val tune = snap.tune
-        val bb = blackbox.summarize()
-        return String.format(
-            Locale.US,
-            """{"armed":%b,"estop":%b,"remaining_s":%.1f,"usb":%b,"pitch":%.2f,"phone_pitch":%.2f,"left_pwm":%.1f,"right_pwm":%.1f,"crashed":%b,"tune":{"kp":%.2f,"ki":%.3f,"kd":%.2f,"target_deg":%.2f,"min_pwm":%.1f},"blackbox":{"samples":%d,"rms_pitch":%.2f,"max_abs_pitch":%.2f}}""",
-            safetyGate.isArmed(nowMs),
-            safetyGate.estopLatched,
-            safetyGate.remainingBudgetSec(nowMs),
-            snap.usbConnected,
-            tel.pitchDeg,
-            snap.phonePitchDeg,
-            tel.leftPwm,
-            tel.rightPwm,
-            tel.crashed,
-            tune.kp,
-            tune.ki,
-            tune.kd,
-            tune.targetDeg,
-            tune.minPwm,
-            bb.totalSamples,
-            bb.rmsArmedPitchDeg,
-            bb.maxAbsPitchDeg,
+        return StatusResponse(
+            armed = safetyGate.isArmed(nowMs),
+            estop = safetyGate.estopLatched,
+            remainingSec = safetyGate.remainingBudgetSec(nowMs),
+            usb = snap.usbConnected,
+            pitch = tel.pitchDeg,
+            phonePitch = snap.phonePitchDeg,
+            leftPwm = tel.leftPwm,
+            rightPwm = tel.rightPwm,
+            crashed = tel.crashed,
+            tune = snap.tune,
+            blackbox = blackbox.summarize(),
         )
     }
 
-    private fun parseQuery(q: String): Map<String, String> =
-        q.split('&').mapNotNull {
-            val idx = it.indexOf('=')
-            if (idx <= 0) null else it.substring(0, idx) to it.substring(idx + 1)
-        }.toMap()
+    private fun statusJson(nowMs: Long): String = encodeStatusJson(buildStatusResponse(nowMs))
+
+    private fun jsonOk(body: String): Response =
+        newFixedLengthResponse(Response.Status.OK, "application/json", body)
+
+    private fun IHTTPSession.param(key: String): String? = parameters[key]?.firstOrNull()
+
+    private fun IHTTPSession.floatParam(key: String): Float? = param(key)?.toFloatOrNull()
 
     override fun close() {
-        running.set(false)
-        runCatching { serverSocket?.close() }
-        pool.shutdownNow()
+        stop()
     }
 
     companion object {
+        internal val json = Json { encodeDefaults = true }
+
+        internal fun encodeStatusJson(status: StatusResponse): String = json.encodeToString(status)
+
         private val HTML_UI = """
             <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
             <title>Pixel Scooter Deadman</title>
