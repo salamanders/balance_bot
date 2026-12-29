@@ -78,7 +78,9 @@ target_link_libraries(balance_pico
     hardware_watchdog
 )
 
-# Route printf/getchar over native USB CDC serial to the Pixel 4
+# Route printf/getchar over native USB CDC serial to the Pixel 4.
+# Cap USB stdout stall wait to 2 ms (default is 500 ms!) so a slow host never freezes the 100 Hz PID loop.
+target_compile_definitions(balance_pico PRIVATE PICO_STDIO_USB_STDOUT_TIMEOUT_US=2000)
 pico_enable_stdio_usb(balance_pico 1)
 pico_enable_stdio_uart(balance_pico 0)
 

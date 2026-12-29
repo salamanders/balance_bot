@@ -5,10 +5,11 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
-import android.os.Build
 import android.util.Log
 import androidx.core.content.ContextCompat
+import androidx.core.content.IntentCompat
 import com.hoho.android.usbserial.driver.UsbSerialPort
 import com.hoho.android.usbserial.driver.UsbSerialProber
 import com.hoho.android.usbserial.util.SerialInputOutputManager
@@ -36,6 +37,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 class PicoUsbBridge(
     private val context: Context,
     private val scope: CoroutineScope,
+    private val onConnected: (PicoUsbBridge) -> Unit = {},
 ) : AutoCloseable {
     private val usbManager = context.getSystemService(Context.USB_SERVICE) as UsbManager
     private val writeLock = Any()
@@ -44,6 +46,7 @@ class PicoUsbBridge(
     private var ioManager: SerialInputOutputManager? = null
     private var writerJob: Job? = null
     private var receiverRegistered = false
+    private var permissionRequestPending = false
 
     private val txChannel = Channel<String>(capacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     private val stopPending = AtomicBoolean(false)
@@ -70,13 +73,23 @@ class PicoUsbBridge(
             ) {
                 when (intent.action) {
                     ACTION_USB_PERMISSION -> {
+                        permissionRequestPending = false
                         val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
                         statusText.value = if (granted) tryConnect() else "USB permission denied"
                     }
 
+                    UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
+                        tryConnect()
+                    }
+
                     UsbManager.ACTION_USB_DEVICE_DETACHED -> {
-                        disconnect()
-                        statusText.value = "Pico USB unplugged"
+                        val detached =
+                            IntentCompat.getParcelableExtra(intent, UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+                        val activeDevice = port?.driver?.device
+                        if (activeDevice == null || detached == null || detached.deviceId == activeDevice.deviceId) {
+                            disconnect()
+                            statusText.value = "Pico USB unplugged"
+                        }
                     }
                 }
             }
@@ -91,6 +104,7 @@ class PicoUsbBridge(
         val filter =
             IntentFilter().apply {
                 addAction(ACTION_USB_PERMISSION)
+                addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
                 addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
             }
         ContextCompat.registerReceiver(
@@ -106,6 +120,7 @@ class PicoUsbBridge(
         if (port != null) return "Connected to Pico W"
         val drivers = UsbSerialProber.getDefaultProber().findAllDrivers(usbManager)
         if (drivers.isEmpty()) {
+            permissionRequestPending = false
             statusText.value = "No USB serial device found"
             return statusText.value
         }
@@ -113,18 +128,21 @@ class PicoUsbBridge(
         val driver = drivers.firstOrNull { it.device.vendorId == PICO_VENDOR_ID } ?: drivers.first()
         val device = driver.device
         if (!usbManager.hasPermission(device)) {
-            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
-            val pi =
-                PendingIntent.getBroadcast(
-                    context,
-                    0,
-                    Intent(ACTION_USB_PERMISSION).setPackage(context.packageName),
-                    flags,
-                )
-            usbManager.requestPermission(device, pi)
+            if (!permissionRequestPending) {
+                permissionRequestPending = true
+                val pi =
+                    PendingIntent.getBroadcast(
+                        context,
+                        0,
+                        Intent(ACTION_USB_PERMISSION).setPackage(context.packageName),
+                        PendingIntent.FLAG_MUTABLE,
+                    )
+                usbManager.requestPermission(device, pi)
+            }
             statusText.value = "Approve USB popup..."
             return statusText.value
         }
+        permissionRequestPending = false
 
         val connection =
             usbManager.openDevice(device) ?: run {
@@ -133,6 +151,7 @@ class PicoUsbBridge(
             }
         val serialPort =
             driver.ports.firstOrNull() ?: run {
+                connection.close()
                 statusText.value = "No CDC serial port exposed"
                 return statusText.value
             }
@@ -144,6 +163,7 @@ class PicoUsbBridge(
             serialPort.rts = true
             connected.value = true
             startIoLoops(serialPort)
+            onConnected(this)
             statusText.value = "Connected to Pico W"
             statusText.value
         } catch (e: IOException) {
@@ -289,6 +309,7 @@ class PicoUsbBridge(
         writerJob = null
         drainTxChannel()
         stopPending.set(false)
+        permissionRequestPending = false
         ioManager?.let { mgr ->
             mgr.listener = null
             mgr.stop()
@@ -309,6 +330,7 @@ class PicoUsbBridge(
             }
         }
         connected.value = false
+        telemetry.value = PicoTelemetry()
     }
 
     override fun close() {

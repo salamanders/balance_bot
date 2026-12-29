@@ -1,6 +1,7 @@
 package info.benjaminhill.balancescooter
 
 import android.content.Context
+import android.content.Intent
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -95,7 +96,10 @@ class MainActivity :
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        usbBridge = PicoUsbBridge(this, lifecycleScope)
+        usbBridge =
+            PicoUsbBridge(this, lifecycleScope) { bridge ->
+                bridge.sendTune(tuneSettings)
+            }
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         imuThread =
             HandlerThread("PixelImuThread", Process.THREAD_PRIORITY_URGENT_DISPLAY).also {
@@ -202,6 +206,12 @@ class MainActivity :
                 }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        usbBridge.tryConnect()
     }
 
     override fun onResume() {

@@ -10,6 +10,7 @@
 #include "hardware/gpio.h"
 #include "hardware/pwm.h"
 #include "hardware/watchdog.h"
+#include "pico/stdio_usb.h"
 #include "pico/stdlib.h"
 #include "pico/time.h"
 
@@ -181,13 +182,17 @@ int main() {
     size_t line_len = 0;
     bool discard_line = false;
 
+    constexpr size_t kMaxUsbRxBytesPerTick = 512;
     absolute_time_t next_tick = make_timeout_time_ms(10);
     uint64_t last_us = to_us_since_boot(get_absolute_time());
     uint32_t tick_count = 0;
 
     while (true) {
-        int ch = getchar_timeout_us(0);
-        while (ch != PICO_ERROR_TIMEOUT) {
+        for (size_t rx_budget = 0; rx_budget < kMaxUsbRxBytesPerTick; ++rx_budget) {
+            const int ch = getchar_timeout_us(0);
+            if (ch == PICO_ERROR_TIMEOUT) {
+                break;
+            }
             if (ch == '\n' || ch == '\r') {
                 if (!discard_line && line_len > 0) {
                     const std::chrono::milliseconds now{to_ms_since_boot(get_absolute_time())};
@@ -204,11 +209,13 @@ int main() {
                     discard_line = true;
                 }
             }
-            ch = getchar_timeout_us(0);
         }
 
         sleep_until(next_tick);
         next_tick = delayed_by_ms(next_tick, 10);
+        if (absolute_time_diff_us(get_absolute_time(), next_tick) < 0) {
+            next_tick = make_timeout_time_ms(10);
+        }
         watchdog_update();
         ++tick_count;
 
@@ -224,12 +231,13 @@ int main() {
         set_hbridge_channel(kDrvAin1Pin, kDrvAin2Pin, out.left_pwm);
         set_hbridge_channel(kDrvBin1Pin, kDrvBin2Pin, out.right_pwm);
 
-        // 25 Hz flight telemetry over USB to Pixel 4
-        if ((tick_count % 4) == 0) {
+        // 25 Hz flight telemetry over USB to Pixel 4 (capped at 2 ms stdout stall in CMake)
+        if ((tick_count % 4) == 0 && stdio_usb_connected()) {
             std::array<char, 128> tel_buf{};
             const int n = balance::format_telemetry(out, tel_buf);
             if (n > 0) {
                 (void)std::fwrite(tel_buf.data(), 1, static_cast<size_t>(n), stdout);
+                (void)std::fflush(stdout);
             }
         }
     }

@@ -24,6 +24,10 @@ import urllib.request
 from pathlib import Path
 
 
+class CliError(OSError):
+    """Raised when the Pixel 4 Deadman HTTP server is unreachable or returns an HTTP error."""
+
+
 def _request(base_url: str, method: str, path: str, params: dict[str, object] | None = None) -> str:
     url = f"{base_url.rstrip('/')}{path}"
     if params:
@@ -36,9 +40,9 @@ def _request(base_url: str, method: str, path: str, params: dict[str, object] | 
             return resp.read().decode("utf-8")
     except urllib.error.HTTPError as err:
         body = err.read().decode("utf-8", errors="replace").strip()
-        raise SystemExit(f"HTTP {err.code} {err.reason}: {body}") from err
+        raise CliError(f"HTTP {err.code} {err.reason}: {body}") from err
     except urllib.error.URLError as err:
-        raise SystemExit(f"Connection failed ({url}): {err.reason}") from err
+        raise CliError(f"Connection failed ({url}): {err.reason}") from err
 
 
 def _print_json(raw: str) -> dict[str, object]:
@@ -196,7 +200,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except CliError as err:
+        raise SystemExit(str(err)) from err
 
 
 if __name__ == "__main__":

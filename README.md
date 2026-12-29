@@ -23,8 +23,8 @@ Two-wheel self-balancing robot pairing a **Raspberry Pi Pico W (C++ 100 Hz PID r
 ## Build, Flash & Tune
 
 ```bash
-make setup        # Install ARM GCC, Pico SDK 2.1.1, and verify Android SDK
-make check        # Run C++ ASan/UBSan tests, build .uf2, run Android JUnit, build .apk
+make setup        # Install ARM GCC, Pico SDK 2.3.1, static analyzers, and verify Android SDK
+make check        # Run C++/Kotlin/Python linters, ASan/UBSan + JUnit + CLI tests, build .uf2 & .apk
 ```
 
 * **Flash Pico W:** Hold `BOOTSEL` while plugging Pico W into USB, then copy `pico/build-uf2/balance_pico.uf2` onto `RPI-RP2`.

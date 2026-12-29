@@ -334,3 +334,18 @@ When appending new entries to this file, use the following Markdown template:
 * **Learning / Root Cause:** Assigning resource handles only *after* post-open configuration leaves `close()`/`disconnect()` blind when configuration throws.
 * **Action / Rules Updated:** None.
 ---
+
+### 2026-12-29 - Full `/lean-modern-mvp` 4-Phase Audit & Two-Pass Convergence
+* **Hypothesis / Goal:** Execute the newly saved global `lean-modern-mvp` skill end-to-end across `pico/`, `android/`, `tools/`, `README.md`, and CI to uncover any remaining real-world cyber-physical or lifecycle bugs without adding complexity.
+* **Experiment / What We Tried:**
+  1. **Phase 1 & 2 (Scope + Live Versions):** Confirmed active Round-1 MVP surface is minimal (`NEXT ROUND` comments intact), verified live Maven/GitHub releases are all current, and updated stale `Pico SDK 2.1.1` text in `README.md` to `2.3.1`.
+  2. **Phase 3 & 4 (Two-Pass Adversarial Power-Wash):**
+     - **Pico 500 ms USB stdout stall (`pico/CMakeLists.txt`, `pico/src/main.cpp`, `pico/src/balance_core.cpp`):** `pico_stdio_usb` defaults `PICO_STDIO_USB_STDOUT_TIMEOUT_US` to `500,000 µs` (`500 ms`), which could freeze the 100 Hz PID motor loop for 500 ms if the USB host stalled reading `TEL`. Capped `PICO_STDIO_USB_STDOUT_TIMEOUT_US=2000` (`2 ms`), gated 25 Hz `TEL` writes on `stdio_usb_connected()` + `std::fflush(stdout)`, bounded per-tick USB RX to `512` bytes, resynced `next_tick` after any >10 ms stall (preventing catch-up bursts), and zeroed stale `derived_phone_rate_dps_` when packet gaps exceed `250 ms`.
+     - **Android duplicate `MainActivity` & `:8090` `BindException` on OTG plug-in (`AndroidManifest.xml`, `MainActivity.kt`):** Added `android:launchMode="singleTop"`, OTG `android:configChanges`, and `onNewIntent()` so `USB_DEVICE_ATTACHED` never spawns a second `MainActivity` competing for port `8090` while leaving `:8090` bound to a paused Activity with frozen IMU sensors.
+     - **PID `tuneSettings` sync across pre-connect `/tune` & Pico reboots (`PicoUsbBridge.kt`, `MainActivity.kt`):** Added `onConnected` callback so `MainActivity` re-sends `tuneSettings` on every USB `(re)connect`, filtered `ACTION_USB_DEVICE_DETACHED` to the active Pico device, cleared stale `PicoTelemetry` on `disconnect()`, deduplicated concurrent USB permission popups (`permissionRequestPending`), and dropped the obsolete `SDK_INT >= S` check (`minSdk = 31`).
+     - **CLI `finally:` Deadman `/release` guarantee + unit tests (`tools/scooter_cli.py`, `tools/test_scooter_cli.py`, `Makefile`):** Changed `_request()` to raise `CliError(OSError)` (converted to `SystemExit` only in `main()`) so `cmd_trial`'s `finally: except OSError:` never misses `/release` cleanup, and added stdlib `unittest` coverage to `make cli-check`.
+* **Observations / Empirical Evidence:**
+  - `make pico-test pico-lint pico-uf2`, `make cli-check` (3 new `unittest` cases + `ruff` + `mypy`), and `./gradlew ktlintCheck testDebugUnitTest assembleDebug --no-daemon` all passed with zero warnings.
+* **Learning / Root Cause:** Inspecting vendor SDK defaults (`pico/stdio_usb.h` 500 ms stdout block timeout) and Android Activity launch modes (`USB_DEVICE_ATTACHED` without `singleTop`) during a structured two-pass convergence loop catches real hardware failure modes that unit tests on pure math miss.
+* **Action / Rules Updated:** Added `tools/test_scooter_cli.py` to `make cli-check` (and CI).
+---

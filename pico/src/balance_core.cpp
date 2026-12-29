@@ -134,9 +134,10 @@ bool BalanceCore::apply_command(const HostCommand& cmd) noexcept {
         if (!cmd.phone_rates && has_prev_phone_pitch_ && cmd.timestamp > last_phone_packet_) {
             const float dt_pkt =
                 std::chrono::duration<float>(cmd.timestamp - last_phone_packet_).count();
-            if (dt_pkt >= 0.002F && dt_pkt <= 0.25F) {
-                derived_phone_rate_dps_ = (*cmd.phone_pitch_deg - prev_phone_pitch_deg_) / dt_pkt;
-            }
+            derived_phone_rate_dps_ =
+                (dt_pkt >= 0.002F && dt_pkt <= 0.25F)
+                    ? ((*cmd.phone_pitch_deg - prev_phone_pitch_deg_) / dt_pkt)
+                    : 0.0F;
         }
         prev_phone_pitch_deg_ = *cmd.phone_pitch_deg;
         phone_propagated_pitch_deg_ = *cmd.phone_pitch_deg;

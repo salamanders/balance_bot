@@ -33,10 +33,11 @@ android-apk:
 	cd android && ./gradlew assembleDebug --no-daemon
 
 cli-check:
-	python3 -m py_compile tools/scooter_cli.py
+	python3 -m py_compile tools/scooter_cli.py tools/test_scooter_cli.py
 	python3 tools/scooter_cli.py --help >/dev/null
-	ruff check tools/scooter_cli.py
-	mypy tools/scooter_cli.py
+	PYTHONPATH=tools python3 -m unittest discover -s tools -p "test_*.py"
+	ruff check tools/scooter_cli.py tools/test_scooter_cli.py
+	mypy tools/scooter_cli.py tools/test_scooter_cli.py
 
 check: pico-test pico-lint pico-uf2 android-lint android-test android-apk cli-check
 
