@@ -5,7 +5,7 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
-import android.net.wifi.WifiManager
+import android.net.ConnectivityManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
@@ -28,17 +28,16 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import fi.iki.elonen.NanoHTTPD
+import info.benjaminhill.balancescooter.protocol.GyroRates
+import info.benjaminhill.balancescooter.protocol.ImuSample
 import info.benjaminhill.balancescooter.protocol.PhoneImuMath
 import info.benjaminhill.balancescooter.protocol.PicoTelemetry
 import info.benjaminhill.balancescooter.protocol.SafetyGate
@@ -47,16 +46,26 @@ import info.benjaminhill.balancescooter.safety.DeadmanHttpServer
 import info.benjaminhill.balancescooter.safety.FlightBlackbox
 import info.benjaminhill.balancescooter.safety.ScooterSnapshot
 import info.benjaminhill.balancescooter.usb.PicoUsbBridge
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import java.io.IOException
+import java.net.Inet4Address
 import java.util.Locale
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 
-class MainActivity : ComponentActivity(), SensorEventListener {
+private data class SafetyUiState(
+    val armed: Boolean = false,
+    val remainingSec: Float = 0f,
+)
+
+class MainActivity :
+    ComponentActivity(),
+    SensorEventListener {
     private val safetyGate = SafetyGate(deadmanTimeout = 1.5.seconds, maxTrialDuration = 10.seconds)
     private val blackbox = FlightBlackbox(capacity = 2000)
 
@@ -78,59 +87,55 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private var arEnabledUi by mutableStateOf(false)
     */
 
-    // 100 Hz volatile Pixel 4 IMU state updated on dedicated PixelImuThread (off UI thread!)
-    @Volatile private var latestPhonePitchDeg = 0f
-    @Volatile private var latestPhonePitchRateDps = 0f
-    @Volatile private var latestPhoneYawRateDps = 0f
+    // Atomic immutable Pixel 4 IMU snapshot updated on PixelImuThread (prevents torn reads)
+    private val latestImu = MutableStateFlow(ImuSample())
+    private val safetyUi = MutableStateFlow(SafetyUiState())
     private val rotMatrixBuf = FloatArray(9)
-
-    private var phonePitchUi by mutableFloatStateOf(0f)
-    private var armedUi by mutableStateOf(false)
-    private var remainingSecUi by mutableFloatStateOf(0f)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         usbBridge = PicoUsbBridge(this, lifecycleScope)
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
-        imuThread = HandlerThread("PixelImuThread", Process.THREAD_PRIORITY_URGENT_DISPLAY).also {
-            it.start()
-            imuHandler = Handler(it.looper)
-        }
-
-        deadmanServer = DeadmanHttpServer(
-            port = 8090,
-            safetyGate = safetyGate,
-            blackbox = blackbox,
-            snapshotProvider = {
-                ScooterSnapshot(
-                    usbConnected = usbBridge.connected.value,
-                    phonePitchDeg = latestPhonePitchDeg,
-                    tune = tuneSettings,
-                    telemetry = usbBridge.telemetry.value,
-                )
-            },
-            onTuneRequest = { updated ->
-                tuneSettings = updated
-                usbBridge.sendTune(updated)
-            },
-            onImmediateStop = { usbBridge.sendEmergencyStop() },
-        ).also { server ->
-            try {
-                server.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
-            } catch (e: IOException) {
-                Log.e("MainActivity", "Failed to bind Deadman HTTP server on :8090", e)
+        imuThread =
+            HandlerThread("PixelImuThread", Process.THREAD_PRIORITY_URGENT_DISPLAY).also {
+                it.start()
+                imuHandler = Handler(it.looper)
             }
-        }
 
-        // 100 Hz low-jitter background command + Phone-IMU stream to Pico W
+        deadmanServer =
+            DeadmanHttpServer(
+                port = 8090,
+                safetyGate = safetyGate,
+                blackbox = blackbox,
+                snapshotProvider = {
+                    ScooterSnapshot(
+                        usbConnected = usbBridge.connected.value,
+                        phonePitchDeg = latestImu.value.pitchDeg.value,
+                        tune = tuneSettings,
+                        telemetry = usbBridge.telemetry.value,
+                    )
+                },
+                onTuneRequest = { updated ->
+                    tuneSettings = updated
+                    usbBridge.sendTune(updated)
+                },
+                onImmediateStop = { usbBridge.sendEmergencyStop() },
+            ).also { server ->
+                try {
+                    server.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
+                } catch (e: IOException) {
+                    Log.e("MainActivity", "Failed to bind Deadman HTTP server on :8090", e)
+                }
+            }
+
+        // Fixed-rate 100 Hz deadline loop for USB command + Phone-IMU streaming and 25 Hz UI/50 Hz log updates
         lifecycleScope.launch(Dispatchers.Default) {
             var tick = 0
+            var nextTickMs = SystemClock.elapsedRealtime()
             while (isActive) {
                 val now = SystemClock.elapsedRealtime()
                 val armed = safetyGate.isArmed(now)
-                val pitch = latestPhonePitchDeg
-                val pitchRate = latestPhonePitchRateDps
-                val yawRate = latestPhoneYawRateDps
+                val imu = latestImu.value
 
                 /* NEXT ROUND (3.c & 4.b.4): Filter requestedVel/requestedTurn through HazardGrid
                 val advice = hazardGrid.filterDrive(...)
@@ -139,54 +144,59 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     velocity = 0f,
                     turnRate = 0f,
                     armed = armed,
-                    phonePitchDeg = pitch,
-                    phonePitchRateDps = pitchRate,
-                    phoneYawRateDps = yawRate,
+                    phonePitchDeg = imu.pitchDeg,
+                    phoneRates = GyroRates(imu.pitchRateDps, imu.yawRateDps),
                 )
-                if ((++tick % 2) == 0) {
+                tick++
+                if (tick % 2 == 0) {
                     blackbox.record(
                         timestampMs = now,
                         armed = armed,
                         telemetry = usbBridge.telemetry.value,
-                        phonePitchDeg = pitch,
+                        phonePitchDeg = imu.pitchDeg.value,
                     )
                 }
-                delay(10.milliseconds)
-            }
-        }
-
-        // Throttled 25 Hz UI refresh on Main thread
-        lifecycleScope.launch {
-            while (isActive) {
-                val now = SystemClock.elapsedRealtime()
-                armedUi = safetyGate.isArmed(now)
-                remainingSecUi = safetyGate.remainingBudgetSec(now)
-                phonePitchUi = latestPhonePitchDeg
-                delay(40.milliseconds)
+                if (tick % 4 == 0) {
+                    safetyUi.value = SafetyUiState(armed = armed, remainingSec = safetyGate.remainingBudgetSec(now))
+                }
+                nextTickMs += 10L
+                val waitMs = nextTickMs - SystemClock.elapsedRealtime()
+                if (waitMs > 0L) {
+                    delay(waitMs.milliseconds)
+                } else if (waitMs < -50L) {
+                    // Resync after process stall so we never burst queued commands
+                    nextTickMs = SystemClock.elapsedRealtime()
+                }
             }
         }
 
         val deadmanUrl = "http://${resolveWifiIp()}:8090"
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
-                val connected by usbBridge.connected.collectAsState()
-                val usbStatus by usbBridge.statusText.collectAsState()
-                val telemetry by usbBridge.telemetry.collectAsState()
+                val connected by usbBridge.connected.collectAsStateWithLifecycle()
+                val usbStatus by usbBridge.statusText.collectAsStateWithLifecycle()
+                val telemetry by usbBridge.telemetry.collectAsStateWithLifecycle()
+                val imu by latestImu.collectAsStateWithLifecycle()
+                val safety by safetyUi.collectAsStateWithLifecycle()
                 Surface(modifier = Modifier.fillMaxSize()) {
                     ScooterDashboard(
                         deadmanUrl = deadmanUrl,
                         usbConnected = connected,
                         usbStatus = usbStatus,
-                        armed = armedUi,
-                        remainingSec = remainingSecUi,
-                        phonePitchDeg = phonePitchUi,
+                        armed = safety.armed,
+                        remainingSec = safety.remainingSec,
+                        phonePitchDeg = imu.pitchDeg.value,
                         telemetry = telemetry,
                         onConnectUsb = { usbBridge.tryConnect() },
                         onEstop = {
                             safetyGate.triggerEstop()
                             usbBridge.sendEmergencyStop()
+                            safetyUi.value = SafetyUiState()
                         },
-                        onResetEstop = { safetyGate.resetEstop() },
+                        onResetEstop = {
+                            safetyGate.resetEstop()
+                            safetyUi.value = SafetyUiState()
+                        },
                     )
                 }
             }
@@ -225,30 +235,33 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         when (event.sensor.type) {
             Sensor.TYPE_GAME_ROTATION_VECTOR -> {
                 SensorManager.getRotationMatrixFromVector(rotMatrixBuf, event.values)
-                latestPhonePitchDeg = PhoneImuMath.uprightPitchDegFromRotationMatrix(rotMatrixBuf)
+                val pitch = PhoneImuMath.uprightPitchDegFromRotationMatrix(rotMatrixBuf)
+                latestImu.update { it.copy(pitchDeg = pitch) }
             }
+
             Sensor.TYPE_GYROSCOPE -> {
-                val (pRate, yRate) = PhoneImuMath.uprightRatesDpsFromGyro(event.values[0], event.values[1])
-                latestPhonePitchRateDps = pRate
-                latestPhoneYawRateDps = yRate
+                val rates = PhoneImuMath.uprightRatesDpsFromGyro(event.values[0], event.values[1])
+                latestImu.update {
+                    it.copy(pitchRateDps = rates.pitchRateDps, yawRateDps = rates.yawRateDps)
+                }
             }
         }
     }
 
-    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+    override fun onAccuracyChanged(
+        sensor: Sensor?,
+        accuracy: Int,
+    ) = Unit
 
-    @Suppress("DEPRECATION")
     private fun resolveWifiIp(): String {
-        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-        val ip = wm?.connectionInfo?.ipAddress ?: 0
-        return if (ip == 0) "pixel4.local" else String.format(
-            Locale.US,
-            "%d.%d.%d.%d",
-            ip and 0xff,
-            ip shr 8 and 0xff,
-            ip shr 16 and 0xff,
-            ip shr 24 and 0xff,
-        )
+        val cm = getSystemService(ConnectivityManager::class.java)
+        val props = cm?.getLinkProperties(cm.activeNetwork)
+        val ipv4 =
+            props
+                ?.linkAddresses
+                ?.map { it.address }
+                ?.firstOrNull { it is Inet4Address && !it.isLoopbackAddress }
+        return ipv4?.hostAddress ?: "pixel4.local"
     }
 }
 
@@ -277,7 +290,15 @@ private fun ScooterDashboard(
                 Text("State: ${if (armed) "ARMED (${String.format(Locale.US, "%.1fs", remainingSec)} left)" else "DISARMED"}")
                 Text("USB Pico W: ${if (usbConnected) "CONNECTED" else "DISCONNECTED"} ($usbStatus)")
                 Text(String.format(Locale.US, "Pitch (Pixel -> Pico): %.2f° -> %.2f°", phonePitchDeg, telemetry.pitchDeg))
-                Text(String.format(Locale.US, "Motors L/R: %.1f%% / %.1f%%  |  Crashed: %b", telemetry.leftPwm, telemetry.rightPwm, telemetry.crashed))
+                Text(
+                    String.format(
+                        Locale.US,
+                        "Motors L/R: %.1f%% / %.1f%%  |  Crashed: %b",
+                        telemetry.leftPwm,
+                        telemetry.rightPwm,
+                        telemetry.crashed,
+                    ),
+                )
                 /* NEXT ROUND (2.f): On-screen wiring warning list */
             }
         }

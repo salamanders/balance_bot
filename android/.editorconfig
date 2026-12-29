@@ -1,0 +1,9 @@
+root = true
+
+[*.{kt,kts}]
+ktlint_code_style = ktlint_official
+ktlint_function_naming_ignore_when_annotated_with = Composable
+# Preserve verbatim `/* NEXT ROUND ... */` comment blocks without star re-alignment
+ktlint_standard_block-comment-initial-star-alignment = disabled
+ktlint_standard_no-single-line-block-comment = disabled
+max_line_length = 140

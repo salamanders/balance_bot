@@ -12,10 +12,12 @@ import androidx.core.content.ContextCompat
 import com.hoho.android.usbserial.driver.UsbSerialPort
 import com.hoho.android.usbserial.driver.UsbSerialProber
 import com.hoho.android.usbserial.util.SerialInputOutputManager
+import info.benjaminhill.balancescooter.protocol.Degrees
+import info.benjaminhill.balancescooter.protocol.GyroRates
 import info.benjaminhill.balancescooter.protocol.PicoProtocol
 import info.benjaminhill.balancescooter.protocol.PicoTelemetry
+import info.benjaminhill.balancescooter.protocol.PwmPercent
 import info.benjaminhill.balancescooter.protocol.TuneSettings
-import java.io.IOException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -25,6 +27,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.IOException
 
 /**
  * Low-latency (~1-2 ms) USB CDC serial link from Pixel 4 to Raspberry Pi Pico W.
@@ -57,20 +60,25 @@ class PicoUsbBridge(
         field = MutableStateFlow(PicoDiagnostics())
     */
 
-    private val usbReceiver = object : BroadcastReceiver() {
-        override fun onReceive(ctx: Context, intent: Intent) {
-            when (intent.action) {
-                ACTION_USB_PERMISSION -> {
-                    val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
-                    statusText.value = if (granted) tryConnect() else "USB permission denied"
-                }
-                UsbManager.ACTION_USB_DEVICE_DETACHED -> {
-                    disconnect()
-                    statusText.value = "Pico USB unplugged"
+    private val usbReceiver =
+        object : BroadcastReceiver() {
+            override fun onReceive(
+                ctx: Context,
+                intent: Intent,
+            ) {
+                when (intent.action) {
+                    ACTION_USB_PERMISSION -> {
+                        val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+                        statusText.value = if (granted) tryConnect() else "USB permission denied"
+                    }
+
+                    UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+                        disconnect()
+                        statusText.value = "Pico USB unplugged"
+                    }
                 }
             }
         }
-    }
 
     init {
         registerUsbReceiver()
@@ -78,10 +86,11 @@ class PicoUsbBridge(
 
     private fun registerUsbReceiver() {
         if (receiverRegistered) return
-        val filter = IntentFilter().apply {
-            addAction(ACTION_USB_PERMISSION)
-            addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
-        }
+        val filter =
+            IntentFilter().apply {
+                addAction(ACTION_USB_PERMISSION)
+                addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+            }
         ContextCompat.registerReceiver(
             context,
             usbReceiver,
@@ -103,25 +112,28 @@ class PicoUsbBridge(
         val device = driver.device
         if (!usbManager.hasPermission(device)) {
             val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
-            val pi = PendingIntent.getBroadcast(
-                context,
-                0,
-                Intent(ACTION_USB_PERMISSION).setPackage(context.packageName),
-                flags,
-            )
+            val pi =
+                PendingIntent.getBroadcast(
+                    context,
+                    0,
+                    Intent(ACTION_USB_PERMISSION).setPackage(context.packageName),
+                    flags,
+                )
             usbManager.requestPermission(device, pi)
             statusText.value = "Approve USB popup..."
             return statusText.value
         }
 
-        val connection = usbManager.openDevice(device) ?: run {
-            statusText.value = "Failed to open USB device"
-            return statusText.value
-        }
-        val serialPort = driver.ports.firstOrNull() ?: run {
-            statusText.value = "No CDC serial port exposed"
-            return statusText.value
-        }
+        val connection =
+            usbManager.openDevice(device) ?: run {
+                statusText.value = "Failed to open USB device"
+                return statusText.value
+            }
+        val serialPort =
+            driver.ports.firstOrNull() ?: run {
+                statusText.value = "No CDC serial port exposed"
+                return statusText.value
+            }
         return try {
             serialPort.open(connection)
             serialPort.setParameters(115200, 8, UsbSerialPort.STOPBITS_1, UsbSerialPort.PARITY_NONE)
@@ -144,9 +156,8 @@ class PicoUsbBridge(
         velocity: Float,
         turnRate: Float,
         armed: Boolean,
-        phonePitchDeg: Float?,
-        phonePitchRateDps: Float? = null,
-        phoneYawRateDps: Float? = null,
+        phonePitchDeg: Degrees?,
+        phoneRates: GyroRates? = null,
     ) {
         txChannel.trySend(
             PicoProtocol.formatCommand(
@@ -154,14 +165,21 @@ class PicoUsbBridge(
                 turnRate = turnRate,
                 armed = armed,
                 phonePitchDeg = phonePitchDeg,
-                phonePitchRateDps = phonePitchRateDps,
-                phoneYawRateDps = phoneYawRateDps,
+                phoneRates = phoneRates,
             ),
         )
     }
 
     fun sendTune(tune: TuneSettings) {
-        enqueueControlLine(PicoProtocol.formatTune(tune.kp, tune.ki, tune.kd, tune.targetDeg, tune.minPwm))
+        enqueueControlLine(
+            PicoProtocol.formatTune(
+                tune.kp,
+                tune.ki,
+                tune.kd,
+                Degrees(tune.targetDeg),
+                PwmPercent(tune.minPwm),
+            ),
+        )
     }
 
     /* NEXT ROUND (1.j, 1.k, 1.l, 1.m): MAP, SIM, SELFTEST, and DIAG USB commands
@@ -199,48 +217,50 @@ class PicoUsbBridge(
     private fun startIoLoops(activePort: UsbSerialPort) {
         // Keep 100 Hz TX on a dedicated DROP_OLDEST channel so blocking USB IN reads never add jitter
         writerJob?.cancel()
-        writerJob = scope.launch(Dispatchers.IO) {
-            for (line in txChannel) {
-                if (!isActive || port !== activePort) break
-                writeSync(line)
+        writerJob =
+            scope.launch(Dispatchers.IO) {
+                for (line in txChannel) {
+                    if (!isActive || port !== activePort) break
+                    writeSync(line)
+                }
             }
-        }
 
         // Event-driven USB IN reads via library SerialInputOutputManager + bounded RX line buffer
         ioManager?.stop()
         val rxBuffer = StringBuilder()
-        val listener = object : SerialInputOutputManager.Listener {
-            override fun onNewData(data: ByteArray) {
-                if (data.isEmpty() || port !== activePort) return
-                rxBuffer.append(String(data, Charsets.US_ASCII))
-                if (rxBuffer.length > MAX_RX_LINE_CHARS && rxBuffer.indexOf('\n') < 0) {
-                    rxBuffer.clear()
-                    return
-                }
-                var nl = rxBuffer.indexOf('\n')
-                while (nl >= 0) {
-                    val line = rxBuffer.substring(0, nl)
-                    rxBuffer.delete(0, nl + 1)
-                    if (line.startsWith("TEL,")) {
-                        PicoProtocol.parseTelemetry(line)?.let { telemetry.value = it }
+        val listener =
+            object : SerialInputOutputManager.Listener {
+                override fun onNewData(data: ByteArray) {
+                    if (data.isEmpty() || port !== activePort) return
+                    rxBuffer.append(String(data, Charsets.US_ASCII))
+                    if (rxBuffer.length > MAX_RX_LINE_CHARS && rxBuffer.indexOf('\n') < 0) {
+                        rxBuffer.clear()
+                        return
                     }
+                    var nl = rxBuffer.indexOf('\n')
+                    while (nl >= 0) {
+                        val line = rxBuffer.substring(0, nl)
+                        rxBuffer.delete(0, nl + 1)
+                        if (line.startsWith("TEL,")) {
+                            PicoProtocol.parseTelemetry(line)?.let { telemetry.value = it }
+                        }
                     /* NEXT ROUND (1.m):
                     else if (line.startsWith("DIAG,")) {
                         PicoProtocol.parseDiagnostics(line)?.let { diagnostics.value = it }
                     }
                     */
-                    nl = rxBuffer.indexOf('\n')
+                        nl = rxBuffer.indexOf('\n')
+                    }
+                    if (rxBuffer.length > MAX_RX_LINE_CHARS) {
+                        rxBuffer.clear()
+                    }
                 }
-                if (rxBuffer.length > MAX_RX_LINE_CHARS) {
-                    rxBuffer.clear()
-                }
-            }
 
-            override fun onRunError(e: Exception) {
-                Log.w(TAG, "USB serial RX stopped", e)
-                disconnect()
+                override fun onRunError(e: Exception) {
+                    Log.w(TAG, "USB serial RX stopped", e)
+                    disconnect()
+                }
             }
-        }
         ioManager = SerialInputOutputManager(activePort, listener).also { it.start() }
     }
 

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <cstdio>
 #include <system_error>
 
 namespace balance {
@@ -45,6 +46,18 @@ namespace {
     return val;
 }
 
+[[nodiscard]] bool consume_optional_float(std::string_view& sv, float& out) noexcept {
+    if (sv.empty()) {
+        return true;
+    }
+    const auto val = consume_float(sv);
+    if (!val) {
+        return false;
+    }
+    out = *val;
+    return true;
+}
+
 [[nodiscard]] std::optional<bool> consume_bit(std::string_view& sv) noexcept {
     const auto tok = consume_token(sv);
     if (!tok || tok->size() != 1) {
@@ -72,7 +85,7 @@ void BalanceCore::reset() noexcept {
     yaw_rate_dps_ = 0.0F;
     consecutive_imu_errors_ = 0;
     has_prev_phone_pitch_ = false;
-    last_phone_packet_ms_ = 0;
+    last_phone_packet_ = std::chrono::milliseconds{0};
     derived_phone_rate_dps_ = 0.0F;
 }
 
@@ -94,11 +107,22 @@ bool BalanceCore::set_config(const PidConfig& cfg) noexcept {
     return true;
 }
 
+void BalanceCore::disarm(ReflexOutput& out, bool non_finite) noexcept {
+    integral_term_ = 0.0F;
+    out.drivers_enabled = false;
+    out.left_pwm = 0.0F;
+    out.right_pwm = 0.0F;
+    if (non_finite) {
+        out.non_finite_fault = true;
+    }
+}
+
 bool BalanceCore::apply_command(const HostCommand& cmd) noexcept {
-    if (!std::isfinite(cmd.velocity) || !std::isfinite(cmd.turn_rate) ||
-        (cmd.has_phone_imu && !std::isfinite(cmd.phone_pitch_deg)) ||
-        (cmd.has_phone_rates &&
-         (!std::isfinite(cmd.phone_pitch_rate_dps) || !std::isfinite(cmd.phone_yaw_rate_dps)))) {
+    const bool valid_imu = !cmd.phone_pitch_deg || std::isfinite(*cmd.phone_pitch_deg);
+    const bool valid_rates = !cmd.phone_rates || (std::isfinite(cmd.phone_rates->pitch_dps) &&
+                                                  std::isfinite(cmd.phone_rates->yaw_dps));
+    if (!std::isfinite(cmd.velocity) || !std::isfinite(cmd.turn_rate) || !valid_imu ||
+        !valid_rates) {
         return false;
     }
     if (!cmd.armed) {
@@ -106,18 +130,17 @@ bool BalanceCore::apply_command(const HostCommand& cmd) noexcept {
         integral_term_ = 0.0F;
     }
 
-    if (cmd.has_phone_imu) {
-        if (!cmd.has_phone_rates && has_prev_phone_pitch_ &&
-            cmd.timestamp_ms > last_phone_packet_ms_) {
+    if (cmd.phone_pitch_deg) {
+        if (!cmd.phone_rates && has_prev_phone_pitch_ && cmd.timestamp > last_phone_packet_) {
             const float dt_pkt =
-                static_cast<float>(cmd.timestamp_ms - last_phone_packet_ms_) * 1e-3F;
+                std::chrono::duration<float>(cmd.timestamp - last_phone_packet_).count();
             if (dt_pkt >= 0.002F && dt_pkt <= 0.25F) {
-                derived_phone_rate_dps_ = (cmd.phone_pitch_deg - prev_phone_pitch_deg_) / dt_pkt;
+                derived_phone_rate_dps_ = (*cmd.phone_pitch_deg - prev_phone_pitch_deg_) / dt_pkt;
             }
         }
-        prev_phone_pitch_deg_ = cmd.phone_pitch_deg;
-        phone_propagated_pitch_deg_ = cmd.phone_pitch_deg;
-        last_phone_packet_ms_ = cmd.timestamp_ms;
+        prev_phone_pitch_deg_ = *cmd.phone_pitch_deg;
+        phone_propagated_pitch_deg_ = *cmd.phone_pitch_deg;
+        last_phone_packet_ = cmd.timestamp;
         has_prev_phone_pitch_ = true;
     }
 
@@ -135,31 +158,34 @@ void BalanceCore::emergency_stop() noexcept {
 }
 
 std::optional<BalanceCore::PhoneImuReading>
-BalanceCore::read_fresh_phone_imu(float dt_sec, uint64_t now_ms) noexcept {
-    if (!last_cmd_.has_phone_imu || !has_prev_phone_pitch_ || now_ms < last_phone_packet_ms_ ||
-        (now_ms - last_phone_packet_ms_) > kMaxPhoneImuAgeMs) {
+BalanceCore::read_fresh_phone_imu(std::chrono::duration<float> dt,
+                                  std::chrono::milliseconds now) noexcept {
+    if (!last_cmd_.phone_pitch_deg || !has_prev_phone_pitch_ || now < last_phone_packet_ ||
+        (now - last_phone_packet_) > kMaxPhoneImuAge) {
         return std::nullopt;
     }
     const float pitch_rate =
-        last_cmd_.has_phone_rates ? last_cmd_.phone_pitch_rate_dps : derived_phone_rate_dps_;
-    if (now_ms > last_phone_packet_ms_) {
-        phone_propagated_pitch_deg_ += pitch_rate * dt_sec;
+        last_cmd_.phone_rates ? last_cmd_.phone_rates->pitch_dps : derived_phone_rate_dps_;
+    if (now > last_phone_packet_) {
+        phone_propagated_pitch_deg_ += pitch_rate * dt.count();
     }
     return PhoneImuReading{
         .pitch_deg = phone_propagated_pitch_deg_,
         .pitch_rate_dps = pitch_rate,
-        .yaw_rate_dps = last_cmd_.has_phone_rates ? last_cmd_.phone_yaw_rate_dps : 0.0F,
+        .yaw_rate_dps = last_cmd_.phone_rates ? last_cmd_.phone_rates->yaw_dps : 0.0F,
     };
 }
 
-ReflexOutput BalanceCore::step(float dt_sec, uint64_t now_ms) noexcept {
+ReflexOutput BalanceCore::step(std::chrono::duration<float> dt,
+                               std::chrono::milliseconds now) noexcept {
     ReflexOutput out{};
+    float dt_sec = dt.count();
     if (!std::isfinite(dt_sec) || dt_sec <= 0.0F || dt_sec > 0.25F) {
         dt_sec = 0.01F;
     }
 
     // 1. Phone-IMU over USB (100 Hz gyro propagation + 60 ms staleness guard)
-    if (const auto sample = read_fresh_phone_imu(dt_sec, now_ms)) {
+    if (const auto sample = read_fresh_phone_imu(std::chrono::duration<float>{dt_sec}, now)) {
         consecutive_imu_errors_ = 0;
         pitch_deg_ = sample->pitch_deg;
         pitch_rate_dps_ = sample->pitch_rate_dps;
@@ -172,9 +198,7 @@ ReflexOutput BalanceCore::step(float dt_sec, uint64_t now_ms) noexcept {
     if (!std::isfinite(pitch_deg_) || !std::isfinite(pitch_rate_dps_)) {
         pitch_deg_ = 0.0F;
         pitch_rate_dps_ = 0.0F;
-        integral_term_ = 0.0F;
-        out.non_finite_fault = true;
-        out.drivers_enabled = false;
+        disarm(out, /*non_finite=*/true);
         return out;
     }
 
@@ -183,8 +207,8 @@ ReflexOutput BalanceCore::step(float dt_sec, uint64_t now_ms) noexcept {
     out.yaw_rate_dps = yaw_rate_dps_;
 
     // 2. Safety cutoffs: 250 ms USB heartbeat deadman, +/-50 deg crash latch, & IMU blindness
-    const bool deadman_expired = !last_cmd_.armed || (now_ms < last_cmd_.timestamp_ms) ||
-                                 ((now_ms - last_cmd_.timestamp_ms) > kDeadmanTimeoutMs);
+    const bool deadman_expired = !last_cmd_.armed || (now < last_cmd_.timestamp) ||
+                                 ((now - last_cmd_.timestamp) > kDeadmanTimeout);
     out.deadman_expired = deadman_expired;
 
     if (std::fabs(pitch_deg_) > cfg_.crash_angle_deg) {
@@ -193,10 +217,7 @@ ReflexOutput BalanceCore::step(float dt_sec, uint64_t now_ms) noexcept {
     out.crashed = latched_crash_;
 
     if (deadman_expired || latched_crash_ || consecutive_imu_errors_ > kMaxConsecutiveImuErrors) {
-        integral_term_ = 0.0F;
-        out.drivers_enabled = false;
-        out.left_pwm = 0.0F;
-        out.right_pwm = 0.0F;
+        disarm(out);
         return out;
     }
 
@@ -219,9 +240,7 @@ ReflexOutput BalanceCore::step(float dt_sec, uint64_t now_ms) noexcept {
 
     const float sym_pwm = apply_deadband(pid_out, cfg_.min_power_visible);
     if (!std::isfinite(sym_pwm)) {
-        integral_term_ = 0.0F;
-        out.non_finite_fault = true;
-        out.drivers_enabled = false;
+        disarm(out, /*non_finite=*/true);
         return out;
     }
 
@@ -359,14 +378,18 @@ float BalanceCore::apply_deadband(float pwm, float min_visible) noexcept {
     return std::copysign(mag, pwm);
 }
 
-bool parse_usb_line(std::string_view line, uint64_t now_ms, BalanceCore& core) noexcept {
-    if (line.empty() || line.size() >= BalanceCore::kMaxUsbLineBytes || line.ends_with(',')) {
-        return false;
+ParseResult parse_usb_line(std::string_view line, std::chrono::milliseconds now,
+                           BalanceCore& core) noexcept {
+    if (line.empty() || line.size() >= BalanceCore::kMaxUsbLineBytes) {
+        return ParseResult::kEmptyOrTooLong;
+    }
+    if (line.ends_with(',')) {
+        return ParseResult::kBadFormat;
     }
 
     if (line == "STOP") {
         core.emergency_stop();
-        return true;
+        return ParseResult::kOk;
     }
 
     /* NEXT ROUND (1.j, 1.k, 1.l, 1.m): PING, DIAG, SELFTEST, SIM, and MAP USB commands
@@ -396,34 +419,34 @@ bool parse_usb_line(std::string_view line, uint64_t now_ms, BalanceCore& core) n
         const auto turn = consume_float(line);
         const auto armed = consume_bit(line);
         if (!vel || !turn || !armed) {
-            return false;
+            return ParseResult::kBadFormat;
         }
 
         HostCommand cmd{
             .velocity = *vel,
             .turn_rate = *turn,
             .armed = *armed,
-            .timestamp_ms = now_ms,
+            .timestamp = now,
         };
         if (!line.empty()) {
             const auto pitch = consume_float(line);
             if (!pitch) {
-                return false;
+                return ParseResult::kBadFormat;
             }
-            cmd.phone_pitch_deg = *pitch;
-            cmd.has_phone_imu = true;
+            cmd.phone_pitch_deg = pitch;
         }
         if (!line.empty()) {
             const auto pitch_rate = consume_float(line);
             const auto yaw_rate = consume_float(line);
             if (!pitch_rate || !yaw_rate) {
-                return false;
+                return ParseResult::kBadFormat;
             }
-            cmd.phone_pitch_rate_dps = *pitch_rate;
-            cmd.phone_yaw_rate_dps = *yaw_rate;
-            cmd.has_phone_rates = true;
+            cmd.phone_rates = PhoneRates{.pitch_dps = *pitch_rate, .yaw_dps = *yaw_rate};
         }
-        return line.empty() && core.apply_command(cmd);
+        if (!line.empty()) {
+            return ParseResult::kBadFormat;
+        }
+        return core.apply_command(cmd) ? ParseResult::kOk : ParseResult::kInvalidValue;
     }
 
     if (line.starts_with("TUNE,")) {
@@ -433,28 +456,30 @@ bool parse_usb_line(std::string_view line, uint64_t now_ms, BalanceCore& core) n
         const auto ki = consume_float(line);
         const auto kd = consume_float(line);
         if (!kp || !ki || !kd) {
-            return false;
+            return ParseResult::kBadFormat;
         }
         cfg.kp = *kp;
         cfg.ki = *ki;
         cfg.kd = *kd;
-        if (!line.empty()) {
-            const auto target = consume_float(line);
-            if (!target) {
-                return false;
-            }
-            cfg.target_angle_deg = *target;
+        if (!consume_optional_float(line, cfg.target_angle_deg) ||
+            !consume_optional_float(line, cfg.min_power_visible) || !line.empty()) {
+            return ParseResult::kBadFormat;
         }
-        if (!line.empty()) {
-            const auto min_pwm = consume_float(line);
-            if (!min_pwm) {
-                return false;
-            }
-            cfg.min_power_visible = *min_pwm;
-        }
-        return line.empty() && core.set_config(cfg);
+        return core.set_config(cfg) ? ParseResult::kOk : ParseResult::kInvalidValue;
     }
-    return false;
+    return ParseResult::kUnknownCommand;
+}
+
+int format_telemetry(const ReflexOutput& out, std::span<char> buf) noexcept {
+    if (buf.empty()) {
+        return -1;
+    }
+    return std::snprintf(
+        buf.data(), buf.size(), "TEL,%.2f,%.2f,%.2f,%.1f,%.1f,%d,%d,%lu\n",
+        static_cast<double>(out.pitch_deg), static_cast<double>(out.pitch_rate_dps),
+        static_cast<double>(out.yaw_rate_dps), static_cast<double>(out.left_pwm),
+        static_cast<double>(out.right_pwm), out.drivers_enabled ? 1 : 0, out.crashed ? 1 : 0,
+        static_cast<unsigned long>(out.consecutive_imu_errors));
 }
 
 } // namespace balance

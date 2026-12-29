@@ -12,8 +12,15 @@ dependencyResolutionManagement {
     repositories {
         google()
         maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
+        exclusiveContent {
+            forRepository {
+                maven { url = uri("https://jitpack.io") }
+            }
+            filter {
+                includeGroup("com.github.mik3y")
+            }
+        }
         mavenCentral()
-        maven { url = uri("https://jitpack.io") }
     }
 }
 

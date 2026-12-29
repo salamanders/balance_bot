@@ -1,21 +1,24 @@
-import org.jetbrains.kotlin.gradle.dsl.JvmTarget
-
 plugins {
     alias(libs.plugins.android.application)
-    alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.serialization)
 }
 
+val ktlintCli: Configuration = configurations.create("ktlintCli")
+
 android {
     namespace = "info.benjaminhill.balancescooter"
-    compileSdk = 35
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 1
+        }
+    }
 
     defaultConfig {
         applicationId = "info.benjaminhill.balancescooter"
         // minSdk 31 supports stock Pixel 4 (Android 13 / API 33) and newer custom ROMs
         minSdk = 31
-        targetSdk = 35
+        targetSdk = 36
         versionCode = 1
         versionName = "0.1.0"
     }
@@ -42,17 +45,23 @@ android {
     androidResources {
         noCompress += "tflite"
     }
+
+    sourceSets {
+        getByName("test").resources.directories.add(rootProject.file("../protocol").path)
+    }
 }
 
 kotlin {
     compilerOptions {
-        jvmTarget.set(JvmTarget.JVM_17)
+        // jvmTarget defaults to android.compileOptions.targetCompatibility under AGP 9 built-in Kotlin
+        allWarningsAsErrors.set(true)
     }
 }
 
 dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
+    implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.androidx.activity.compose)
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui)
@@ -68,5 +77,22 @@ dependencies {
     // implementation(libs.google.arcore)
     // implementation(libs.tensorflow.lite)
 
+    ktlintCli(libs.ktlint.cli)
     testImplementation(libs.junit)
+}
+
+tasks.register<JavaExec>("ktlintCheck") {
+    group = "verification"
+    description = "Check Kotlin style using ktlint CLI (resolved via Maven mirror)"
+    classpath = ktlintCli
+    mainClass.set("com.pinterest.ktlint.Main")
+    args("src/**/*.kt", "!src/**/vision/*.kt")
+}
+
+tasks.register<JavaExec>("ktlintFormat") {
+    group = "formatting"
+    description = "Auto-format active Kotlin files using ktlint CLI"
+    classpath = ktlintCli
+    mainClass.set("com.pinterest.ktlint.Main")
+    args("-F", "src/**/*.kt", "!src/**/vision/*.kt")
 }

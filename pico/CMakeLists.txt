@@ -32,6 +32,9 @@ if(PICO_HOST_TESTS_ONLY)
     enable_testing()
     add_executable(test_balance_core tests/test_balance_core.cpp)
     target_link_libraries(test_balance_core PRIVATE balance_core)
+    target_compile_definitions(test_balance_core PRIVATE
+        WIRE_VECTORS_PATH="${CMAKE_CURRENT_SOURCE_DIR}/../protocol/wire_vectors.txt"
+    )
     target_compile_options(test_balance_core PRIVATE ${BALANCE_STRICT_CXX_FLAGS})
 
     if(PICO_ENABLE_SANITIZERS)

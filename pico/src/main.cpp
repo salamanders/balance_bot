@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <string_view>
@@ -37,24 +38,20 @@ void init_pwm_pin(uint pin) {
 }
 
 void set_hbridge_channel(uint pin_in1, uint pin_in2, float percent) {
-    if (!std::isfinite(percent)) {
-        pwm_set_gpio_level(pin_in1, 0);
-        pwm_set_gpio_level(pin_in2, 0);
-        return;
+    uint16_t in1_duty = 0;
+    uint16_t in2_duty = 0;
+    if (std::isfinite(percent)) {
+        const float clamped = std::clamp(percent, -100.0F, 100.0F);
+        const auto duty =
+            static_cast<uint16_t>((std::fabs(clamped) / 100.0F) * static_cast<float>(kPwmWrap));
+        if (clamped > 0.05F) {
+            in1_duty = duty;
+        } else if (clamped < -0.05F) {
+            in2_duty = duty;
+        }
     }
-    const float clamped = std::clamp(percent, -100.0F, 100.0F);
-    const float scaled = (std::fabs(clamped) / 100.0F) * static_cast<float>(kPwmWrap);
-    const auto duty = static_cast<uint16_t>(scaled);
-    if (clamped > 0.05F) {
-        pwm_set_gpio_level(pin_in1, duty);
-        pwm_set_gpio_level(pin_in2, 0);
-    } else if (clamped < -0.05F) {
-        pwm_set_gpio_level(pin_in1, 0);
-        pwm_set_gpio_level(pin_in2, duty);
-    } else {
-        pwm_set_gpio_level(pin_in1, 0);
-        pwm_set_gpio_level(pin_in2, 0);
-    }
+    pwm_set_gpio_level(pin_in1, in1_duty);
+    pwm_set_gpio_level(pin_in2, in2_duty);
 }
 
 /* NEXT ROUND (1.h, 1.i, 1.m): DRV8833 nFAULT (GP11), MPU-6050 I2C (GP4/GP5) + 9-clock SCL
@@ -193,10 +190,10 @@ int main() {
         while (ch != PICO_ERROR_TIMEOUT) {
             if (ch == '\n' || ch == '\r') {
                 if (!discard_line && line_len > 0) {
-                    const uint64_t now_ms = to_ms_since_boot(get_absolute_time());
+                    const std::chrono::milliseconds now{to_ms_since_boot(get_absolute_time())};
                     // Malformed USB noise lines are intentionally dropped without side effects
-                    (void)balance::parse_usb_line(std::string_view{line_buf.data(), line_len},
-                                                  now_ms, core);
+                    (void)balance::parse_usb_line(std::string_view{line_buf.data(), line_len}, now,
+                                                  core);
                 }
                 line_len = 0;
                 discard_line = false;
@@ -216,11 +213,12 @@ int main() {
         ++tick_count;
 
         const uint64_t now_us = to_us_since_boot(get_absolute_time());
-        const float dt_sec = static_cast<float>(now_us - last_us) * 1e-6F;
+        const std::chrono::duration<float> dt = std::chrono::microseconds{now_us - last_us};
         last_us = now_us;
-        const uint64_t now_ms = now_us / 1000;
+        const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::microseconds{now_us});
 
-        const balance::ReflexOutput out = core.step(dt_sec, now_ms);
+        const balance::ReflexOutput out = core.step(dt, now);
 
         gpio_put(kDrvSleepPin, out.drivers_enabled ? 1 : 0);
         set_hbridge_channel(kDrvAin1Pin, kDrvAin2Pin, out.left_pwm);
@@ -228,12 +226,11 @@ int main() {
 
         // 25 Hz flight telemetry over USB to Pixel 4
         if ((tick_count % 4) == 0) {
-            std::printf("TEL,%.2f,%.2f,%.2f,%.1f,%.1f,%d,%d,%lu\n",
-                        static_cast<double>(out.pitch_deg), static_cast<double>(out.pitch_rate_dps),
-                        static_cast<double>(out.yaw_rate_dps), static_cast<double>(out.left_pwm),
-                        static_cast<double>(out.right_pwm), out.drivers_enabled ? 1 : 0,
-                        out.crashed ? 1 : 0,
-                        static_cast<unsigned long>(out.consecutive_imu_errors));
+            std::array<char, 128> tel_buf{};
+            const int n = balance::format_telemetry(out, tel_buf);
+            if (n > 0) {
+                (void)std::fwrite(tel_buf.data(), 1, static_cast<size_t>(n), stdout);
+            }
         }
     }
 }

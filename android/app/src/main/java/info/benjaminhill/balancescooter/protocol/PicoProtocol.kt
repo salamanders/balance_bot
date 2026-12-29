@@ -1,11 +1,35 @@
 package info.benjaminhill.balancescooter.protocol
 
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.atan2
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
-import kotlinx.serialization.SerialName
-import kotlinx.serialization.Serializable
+
+@Serializable
+@JvmInline
+value class Degrees(
+    val value: Float,
+)
+
+@Serializable
+@JvmInline
+value class PwmPercent(
+    val value: Float,
+)
+
+data class GyroRates(
+    val pitchRateDps: Float,
+    val yawRateDps: Float,
+)
+
+data class ImuSample(
+    val pitchDeg: Degrees = Degrees(0f),
+    val pitchRateDps: Float = 0f,
+    val yawRateDps: Float = 0f,
+)
 
 data class PicoTelemetry(
     val pitchDeg: Float = 0f,
@@ -25,7 +49,45 @@ data class TuneSettings(
     val kd: Float = 0.5f,
     @SerialName("target_deg") val targetDeg: Float = 0.0f,
     @SerialName("min_pwm") val minPwm: Float = 18.0f,
-)
+) {
+    init {
+        require(isValid(kp, ki, kd, targetDeg, minPwm)) {
+            "Invalid PID tune: kp=$kp ki=$ki kd=$kd targetDeg=$targetDeg minPwm=$minPwm"
+        }
+    }
+
+    companion object {
+        fun isValid(
+            kp: Float,
+            ki: Float,
+            kd: Float,
+            targetDeg: Float,
+            minPwm: Float,
+        ): Boolean =
+            kp.isFinite() &&
+                ki.isFinite() &&
+                kd.isFinite() &&
+                targetDeg.isFinite() &&
+                minPwm.isFinite() &&
+                kp >= 0f &&
+                ki >= 0f &&
+                kd >= 0f &&
+                minPwm in 0f..95f
+
+        fun validatedOrNull(
+            kp: Float,
+            ki: Float,
+            kd: Float,
+            targetDeg: Float,
+            minPwm: Float,
+        ): TuneSettings? =
+            if (isValid(kp, ki, kd, targetDeg, minPwm)) {
+                TuneSettings(kp, ki, kd, targetDeg, minPwm)
+            } else {
+                null
+            }
+    }
+}
 
 /* NEXT ROUND (1.h-1.m, 2.f, 4.b.5-6): PicoDiagnostics & MapSettings preserved for Round 2
 data class PicoDiagnostics(
@@ -93,23 +155,28 @@ data class MapSettings(
 )
 */
 
+fun String.toFiniteFloatOrNull(): Float? = toFloatOrNull()?.takeIf { it.isFinite() }
+
 /**
  * Gimbal-lock-free IMU math for an upright portrait-mounted Pixel 4
  * (USB-C port at bottom, rear camera facing forward `-Z`, screen facing backward `+Z`).
  */
 object PhoneImuMath {
-    fun uprightPitchDegFromRotationMatrix(rotMatrix: FloatArray): Float {
-        if (rotMatrix.size < 9) return 0f
+    fun uprightPitchDegFromRotationMatrix(rotMatrix: FloatArray): Degrees {
+        if (rotMatrix.size < 9) return Degrees(0f)
         val upY = rotMatrix[7].toDouble()
         val upZ = rotMatrix[8].toDouble()
-        return Math.toDegrees(atan2(upZ, upY)).toFloat()
+        return Degrees(Math.toDegrees(atan2(upZ, upY)).toFloat())
     }
 
-    fun uprightRatesDpsFromGyro(wxRadS: Float, wyRadS: Float): Pair<Float, Float> {
-        val pitchRateDps = -Math.toDegrees(wxRadS.toDouble()).toFloat()
-        val yawRateDps = -Math.toDegrees(wyRadS.toDouble()).toFloat()
-        return pitchRateDps to yawRateDps
-    }
+    fun uprightRatesDpsFromGyro(
+        wxRadS: Float,
+        wyRadS: Float,
+    ): GyroRates =
+        GyroRates(
+            pitchRateDps = -Math.toDegrees(wxRadS.toDouble()).toFloat(),
+            yawRateDps = -Math.toDegrees(wyRadS.toDouble()).toFloat(),
+        )
 }
 
 object PicoProtocol {
@@ -117,57 +184,66 @@ object PicoProtocol {
         velocity: Float,
         turnRate: Float,
         armed: Boolean,
-        phonePitchDeg: Float? = null,
-        phonePitchRateDps: Float? = null,
-        phoneYawRateDps: Float? = null,
+        phonePitchDeg: Degrees? = null,
+        phoneRates: GyroRates? = null,
     ): String {
-        val v = velocity.coerceIn(-1f, 1f)
-        val t = turnRate.coerceIn(-1f, 1f)
-        val armBit = if (armed) 1 else 0
-        return when {
-            phonePitchDeg != null && phonePitchRateDps != null && phoneYawRateDps != null ->
-                String.format(
-                    Locale.US,
-                    "CMD,%.3f,%.3f,%d,%.2f,%.2f,%.2f\n",
-                    v,
-                    t,
-                    armBit,
-                    phonePitchDeg,
-                    phonePitchRateDps,
-                    phoneYawRateDps,
-                )
-            phonePitchDeg != null ->
-                String.format(Locale.US, "CMD,%.3f,%.3f,%d,%.2f\n", v, t, armBit, phonePitchDeg)
-            else ->
-                String.format(Locale.US, "CMD,%.3f,%.3f,%d\n", v, t, armBit)
-        }
+        val fields =
+            buildList {
+                add("CMD")
+                add(String.format(Locale.US, "%.3f", velocity.coerceIn(-1f, 1f)))
+                add(String.format(Locale.US, "%.3f", turnRate.coerceIn(-1f, 1f)))
+                add(if (armed) "1" else "0")
+                if (phonePitchDeg != null) {
+                    add(String.format(Locale.US, "%.2f", phonePitchDeg.value))
+                    if (phoneRates != null) {
+                        add(String.format(Locale.US, "%.2f", phoneRates.pitchRateDps))
+                        add(String.format(Locale.US, "%.2f", phoneRates.yawRateDps))
+                    }
+                }
+            }
+        return fields.joinToString(separator = ",", postfix = "\n")
     }
 
     fun formatTune(
         kp: Float,
         ki: Float,
         kd: Float,
-        targetDeg: Float = 0f,
-        minPwm: Float = 18f,
-    ): String = String.format(Locale.US, "TUNE,%.3f,%.4f,%.3f,%.2f,%.1f\n", kp, ki, kd, targetDeg, minPwm)
+        targetDeg: Degrees = Degrees(0f),
+        minPwm: PwmPercent = PwmPercent(18f),
+    ): String =
+        String.format(
+            Locale.US,
+            "TUNE,%.3f,%.4f,%.3f,%.2f,%.1f\n",
+            kp,
+            ki,
+            kd,
+            targetDeg.value,
+            minPwm.value,
+        )
 
     fun parseTelemetry(line: String): PicoTelemetry? {
         val trimmed = line.trim()
         if (!trimmed.startsWith("TEL,")) return null
         val parts = trimmed.split(',')
         if (parts.size < 9) return null
-        return runCatching {
-            PicoTelemetry(
-                pitchDeg = parts[1].toFloat(),
-                pitchRateDps = parts[2].toFloat(),
-                yawRateDps = parts[3].toFloat(),
-                leftPwm = parts[4].toFloat(),
-                rightPwm = parts[5].toFloat(),
-                driversEnabled = parts[6].toInt() != 0,
-                crashed = parts[7].toInt() != 0,
-                imuErrors = parts[8].toLong(),
-            )
-        }.getOrNull()
+        val pitch = parts[1].toFiniteFloatOrNull() ?: return null
+        val pitchRate = parts[2].toFiniteFloatOrNull() ?: return null
+        val yawRate = parts[3].toFiniteFloatOrNull() ?: return null
+        val leftPwm = parts[4].toFiniteFloatOrNull() ?: return null
+        val rightPwm = parts[5].toFiniteFloatOrNull() ?: return null
+        val enabled = parts[6].toIntOrNull() ?: return null
+        val crashed = parts[7].toIntOrNull() ?: return null
+        val imuErrors = parts[8].toLongOrNull() ?: return null
+        return PicoTelemetry(
+            pitchDeg = pitch,
+            pitchRateDps = pitchRate,
+            yawRateDps = yawRate,
+            leftPwm = leftPwm,
+            rightPwm = rightPwm,
+            driversEnabled = enabled != 0,
+            crashed = crashed != 0,
+            imuErrors = imuErrors,
+        )
     }
 
     /* NEXT ROUND (1.j, 1.l, 1.m): formatMap, formatSim, and parseDiagnostics
@@ -214,7 +290,7 @@ object PicoProtocol {
 }
 
 /**
- * Enforces both living-room safety rules from AGENTS.md:
+ * Lock-free atomic state machine enforcing both living-room safety rules from AGENTS.md:
  * 1. Continuous Deadman heartbeat (expires after [deadmanTimeout]).
  * 2. Hard experiment time bound ([maxTrialDuration]) per armed trial.
  */
@@ -225,50 +301,65 @@ class SafetyGate(
     private val deadmanTimeoutMs: Long = deadmanTimeout.inWholeMilliseconds
     private val maxTrialDurationMs: Long = maxTrialDuration.inWholeMilliseconds
 
-    @Volatile var estopLatched: Boolean = false
-        private set
+    private data class GateState(
+        val estopLatched: Boolean = false,
+        val lastHeartbeatMs: Long = -1L,
+        val armedSinceMs: Long = -1L,
+    )
 
-    @Volatile private var lastHeartbeatMs: Long = -1L
-    @Volatile private var armedSinceMs: Long = -1L
+    private val state = AtomicReference(GateState())
 
-    @Synchronized
+    val estopLatched: Boolean
+        get() = state.get().estopLatched
+
     fun receiveHeartbeat(nowMs: Long) {
-        if (estopLatched) return
-        val wasAlive = isDeadmanAlive(nowMs)
-        lastHeartbeatMs = nowMs
-        if (!wasAlive || armedSinceMs < 0L) {
-            armedSinceMs = nowMs
+        state.updateAndGet { cur ->
+            if (cur.estopLatched) {
+                cur
+            } else {
+                val wasAlive = isDeadmanAlive(cur, nowMs)
+                val newArmedSince = if (!wasAlive || cur.armedSinceMs < 0L) nowMs else cur.armedSinceMs
+                cur.copy(lastHeartbeatMs = nowMs, armedSinceMs = newArmedSince)
+            }
         }
     }
 
-    @Synchronized
     fun release() {
-        lastHeartbeatMs = -1L
-        armedSinceMs = -1L
+        state.updateAndGet { cur -> cur.copy(lastHeartbeatMs = -1L, armedSinceMs = -1L) }
     }
 
-    @Synchronized
     fun triggerEstop() {
-        estopLatched = true
-        release()
+        state.set(GateState(estopLatched = true))
     }
 
-    @Synchronized
     fun resetEstop() {
-        estopLatched = false
-        release()
+        state.set(GateState(estopLatched = false))
     }
 
-    fun isDeadmanAlive(nowMs: Long): Boolean =
-        !estopLatched && lastHeartbeatMs >= 0L && (nowMs - lastHeartbeatMs) in 0..deadmanTimeoutMs
+    fun isDeadmanAlive(nowMs: Long): Boolean = isDeadmanAlive(state.get(), nowMs)
 
-    fun isWithinTrialBudget(nowMs: Long): Boolean =
-        armedSinceMs >= 0L && (nowMs - armedSinceMs) in 0..maxTrialDurationMs
+    fun isWithinTrialBudget(nowMs: Long): Boolean = isWithinTrialBudget(state.get(), nowMs)
 
-    fun isArmed(nowMs: Long): Boolean = isDeadmanAlive(nowMs) && isWithinTrialBudget(nowMs)
+    fun isArmed(nowMs: Long): Boolean = isArmed(state.get(), nowMs)
 
     fun remainingBudgetSec(nowMs: Long): Float {
-        if (!isArmed(nowMs)) return 0f
-        return ((maxTrialDurationMs - (nowMs - armedSinceMs)).coerceAtLeast(0L)) / 1000f
+        val cur = state.get()
+        if (!isArmed(cur, nowMs)) return 0f
+        return (maxTrialDurationMs - (nowMs - cur.armedSinceMs)).coerceAtLeast(0L) / 1000f
     }
+
+    private fun isDeadmanAlive(
+        cur: GateState,
+        nowMs: Long,
+    ): Boolean = !cur.estopLatched && cur.lastHeartbeatMs >= 0L && (nowMs - cur.lastHeartbeatMs) in 0..deadmanTimeoutMs
+
+    private fun isWithinTrialBudget(
+        cur: GateState,
+        nowMs: Long,
+    ): Boolean = cur.armedSinceMs >= 0L && (nowMs - cur.armedSinceMs) in 0..maxTrialDurationMs
+
+    private fun isArmed(
+        cur: GateState,
+        nowMs: Long,
+    ): Boolean = isDeadmanAlive(cur, nowMs) && isWithinTrialBudget(cur, nowMs)
 }

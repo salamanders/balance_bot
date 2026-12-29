@@ -1,11 +1,11 @@
 package info.benjaminhill.balancescooter.safety
 
 import info.benjaminhill.balancescooter.protocol.PicoTelemetry
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.sqrt
-import kotlinx.serialization.SerialName
-import kotlinx.serialization.Serializable
 
 data class FlightSample(
     val timestampMs: Long,
@@ -36,7 +36,9 @@ data class BlackboxSummary(
  * Thread-safe fixed-capacity flight recorder (~40s at 50 Hz) served over `GET /flight.csv`
  * and summarized in `GET /status` so remote AI CLIs can inspect balance trials without ADB/SCP.
  */
-class FlightBlackbox(private val capacity: Int = 2000) {
+class FlightBlackbox(
+    private val capacity: Int = 2000,
+) {
     private val ring = ArrayDeque<FlightSample>(capacity)
 
     @Synchronized

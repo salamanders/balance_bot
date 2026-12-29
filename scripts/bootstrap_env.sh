@@ -16,7 +16,7 @@ fi
 PICO_DIR="${PICO_SDK_PATH:-$HOME/.local/share/pico-sdk}"
 if [ ! -d "$PICO_DIR/.git" ]; then
   mkdir -p "$(dirname "$PICO_DIR")"
-  git clone --depth 1 --branch 2.1.1 https://github.com/raspberrypi/pico-sdk.git "$PICO_DIR"
+  git clone --depth 1 --branch 2.3.1 https://github.com/raspberrypi/pico-sdk.git "$PICO_DIR"
   git -C "$PICO_DIR" submodule update --init --depth 1 lib/tinyusb lib/cyw43-driver
 fi
 

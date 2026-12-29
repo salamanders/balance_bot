@@ -1,9 +1,11 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <numbers>
 #include <optional>
+#include <span>
 #include <string_view>
 
 namespace balance {
@@ -28,16 +30,18 @@ struct PidConfig {
     */
 };
 
+struct PhoneRates {
+    float pitch_dps = 0.0F; // Pixel 4 pitch gyro (deg/s)
+    float yaw_dps = 0.0F;   // Pixel 4 yaw gyro (deg/s)
+};
+
 struct HostCommand {
     float velocity = 0.0F;  // [-1.0, 1.0] (parsed in CMD; driving enabled in Next Round)
     float turn_rate = 0.0F; // [-1.0, 1.0] (parsed in CMD; steering enabled in Next Round)
     bool armed = false;
-    float phone_pitch_deg = 0.0F;      // Pixel 4 upright pitch (deg)
-    float phone_pitch_rate_dps = 0.0F; // Pixel 4 pitch gyro (deg/s)
-    float phone_yaw_rate_dps = 0.0F;   // Pixel 4 yaw gyro (deg/s)
-    bool has_phone_imu = false;
-    bool has_phone_rates = false;
-    uint64_t timestamp_ms = 0;
+    std::optional<float> phone_pitch_deg{}; // Pixel 4 upright pitch (deg)
+    std::optional<PhoneRates> phone_rates{};
+    std::chrono::milliseconds timestamp{0};
 };
 
 struct ReflexOutput {
@@ -51,6 +55,14 @@ struct ReflexOutput {
     bool deadman_expired = false;
     bool non_finite_fault = false;
     uint32_t consecutive_imu_errors = 0;
+};
+
+enum class ParseResult : uint8_t {
+    kOk = 0,
+    kEmptyOrTooLong,
+    kUnknownCommand,
+    kBadFormat,
+    kInvalidValue,
 };
 
 /* NEXT ROUND (1.h - 1.m): External MPU-6050, MAP polarity flip, SELFTEST, SIM, and DIAG structs
@@ -103,12 +115,13 @@ struct DiagnosticsReport {
 
 class BalanceCore {
   public:
-    static constexpr uint64_t kDeadmanTimeoutMs = 250;
-    static constexpr uint64_t kMaxPhoneImuAgeMs = 60; // Max age before phone IMU sample is stale
+    static constexpr std::chrono::milliseconds kDeadmanTimeout{250};
+    static constexpr std::chrono::milliseconds kMaxPhoneImuAge{60};
     static constexpr uint32_t kMaxConsecutiveImuErrors = 10;
     static constexpr size_t kMaxUsbLineBytes = 128;
 
-    static_assert(kDeadmanTimeoutMs >= 50 && kDeadmanTimeoutMs <= 1000,
+    static_assert(kDeadmanTimeout >= std::chrono::milliseconds{50} &&
+                      kDeadmanTimeout <= std::chrono::milliseconds{1000},
                   "Deadman timeout must stay within safe reflex bounds");
     static_assert(kMaxConsecutiveImuErrors > 0 && kMaxConsecutiveImuErrors <= 25,
                   "IMU blindness threshold must bound open-loop drift");
@@ -125,7 +138,8 @@ class BalanceCore {
     void emergency_stop() noexcept;
 
     // Round-1 MVP deterministic 100 Hz step driven by Pixel 4 USB IMU stream (no heap, NaN-safe).
-    [[nodiscard]] ReflexOutput step(float dt_sec, uint64_t now_ms) noexcept;
+    [[nodiscard]] ReflexOutput step(std::chrono::duration<float> dt,
+                                    std::chrono::milliseconds now) noexcept;
 
     /* NEXT ROUND (1.h - 1.m): HardwareMapping, SIM mode, SELFTEST, and local MPU-6050 step APIs
     void set_mapping(const HardwareMapping& map) noexcept { map_ = map; }
@@ -147,9 +161,10 @@ class BalanceCore {
 
     [[nodiscard]] static float apply_deadband(float pwm, float min_visible) noexcept;
     [[nodiscard]] static bool is_valid_config(const PidConfig& cfg) noexcept;
+    void disarm(ReflexOutput& out, bool non_finite = false) noexcept;
 
-    [[nodiscard]] std::optional<PhoneImuReading> read_fresh_phone_imu(float dt_sec,
-                                                                      uint64_t now_ms) noexcept;
+    [[nodiscard]] std::optional<PhoneImuReading>
+    read_fresh_phone_imu(std::chrono::duration<float> dt, std::chrono::milliseconds now) noexcept;
 
     PidConfig cfg_;
     HostCommand last_cmd_{};
@@ -162,7 +177,7 @@ class BalanceCore {
     uint32_t consecutive_imu_errors_ = 0;
 
     // Phone-IMU over USB state (100 Hz gyro prediction between USB packets + 60 ms staleness guard)
-    uint64_t last_phone_packet_ms_ = 0;
+    std::chrono::milliseconds last_phone_packet_{0};
     bool has_prev_phone_pitch_ = false;
     float prev_phone_pitch_deg_ = 0.0F;
     float phone_propagated_pitch_deg_ = 0.0F;
@@ -170,13 +185,14 @@ class BalanceCore {
 };
 
 // Zero-allocation C++20 string_view parser for Round-1 MVP USB CDC commands from Pixel 4:
-//   CMD,<vel>,<turn>,<armed>,<phone_pitch>[,<phone_pitch_rate>,<phone_yaw_rate>]
+//   CMD,<vel>,<turn>,<armed>[,<phone_pitch>[,<phone_pitch_rate>,<phone_yaw_rate>]]
 //   TUNE,<kp>,<ki>,<kd>[,<target_deg>[,<min_pwm>]]
 //   STOP
-[[nodiscard]] bool parse_usb_line(std::string_view line, uint64_t now_ms,
-                                  BalanceCore& core) noexcept;
-[[nodiscard]] inline bool parse_usb_line(std::nullptr_t, uint64_t, BalanceCore&) noexcept {
-    return false;
-}
+[[nodiscard]] ParseResult parse_usb_line(std::string_view line, std::chrono::milliseconds now,
+                                         BalanceCore& core) noexcept;
+ParseResult parse_usb_line(std::nullptr_t, std::chrono::milliseconds, BalanceCore&) = delete;
+
+// Formats the 25 Hz TEL line into a caller-supplied buffer (zero heap allocation).
+[[nodiscard]] int format_telemetry(const ReflexOutput& out, std::span<char> buf) noexcept;
 
 } // namespace balance

@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  pico:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Pico toolchain & static analyzers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake ninja-build gcc-arm-none-eabi \
+            libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib \
+            clang-tidy clang-format cppcheck
+      - name: Run Pico host tests (ASan + UBSan) and lint
+        run: make pico-test pico-lint
+      - name: Fetch pico-sdk 2.3.1
+        run: |
+          git clone --depth 1 --branch 2.3.1 https://github.com/raspberrypi/pico-sdk.git "$HOME/.local/share/pico-sdk"
+          git -C "$HOME/.local/share/pico-sdk" submodule update --init --depth 1 lib/tinyusb lib/cyw43-driver
+      - name: Build Pico W UF2 firmware
+        run: make pico-uf2
+
+  android:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: android-actions/setup-android@v3
+      - name: Install Android SDK 37.1 & Build-Tools 36.0.0
+        run: yes | sdkmanager "platforms;android-37.1" "build-tools;36.0.0" >/dev/null
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Run Android ktlint, unit tests, and debug APK build
+        working-directory: android
+        run: ./gradlew ktlintCheck testDebugUnitTest assembleDebug --no-daemon
+
+  cli:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ruff and mypy
+        run: pip install --quiet ruff mypy
+      - name: Run CLI checks
+        run: make cli-check

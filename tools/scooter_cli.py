@@ -16,11 +16,11 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 import sys
 import time
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 
 def _request(base_url: str, method: str, path: str, params: dict[str, object] | None = None) -> str:
@@ -141,15 +141,26 @@ def cmd_flight_csv(base_url: str, out_csv: str | None) -> int:
 #     return 0
 
 
+def _build_base_url(args: argparse.Namespace) -> str:
+    return f"http://{args.host}:{args.port}"
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Pixel 4 + Pico W Balance Scooter Round-1 MVP CLI")
     p.add_argument("--host", default="127.0.0.1", help="Pixel 4 Wi-Fi IP or hostname")
     p.add_argument("--port", type=int, default=8090, help="Deadman HTTP server port (default: 8090)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("status", help="Print real-time status, active PID tune, and blackbox summary")
-    sub.add_parser("estop", help="Trigger latched emergency stop")
-    sub.add_parser("reset-estop", help="Clear emergency stop latch")
+    status_p = sub.add_parser("status", help="Print real-time status, active PID tune, and blackbox summary")
+    status_p.set_defaults(func=lambda args: cmd_status(_build_base_url(args)))
+
+    estop_p = sub.add_parser("estop", help="Trigger latched emergency stop")
+    estop_p.set_defaults(func=lambda args: (_print_json(_request(_build_base_url(args), "POST", "/estop")), 0)[1])
+
+    reset_p = sub.add_parser("reset-estop", help="Clear emergency stop latch")
+    reset_p.set_defaults(
+        func=lambda args: (_print_json(_request(_build_base_url(args), "POST", "/reset_estop")), 0)[1]
+    )
 
     tune_p = sub.add_parser("tune", help="Live-update PID gains without reflashing")
     tune_p.add_argument("--kp", type=float)
@@ -157,13 +168,16 @@ def build_parser() -> argparse.ArgumentParser:
     tune_p.add_argument("--kd", type=float)
     tune_p.add_argument("--target", type=float, help="Target equilibrium angle (deg)")
     tune_p.add_argument("--min-pwm", type=float, help="Minimum stiction deadband PWM (%)")
+    tune_p.set_defaults(func=lambda args: cmd_tune(_build_base_url(args), args))
 
     trial_p = sub.add_parser("trial", help="Run a bounded Deadman-guarded trial (<=10s) & pull CSV")
     trial_p.add_argument("--duration", type=float, default=2.0, help="Trial seconds (max 10.0)")
     trial_p.add_argument("--out", help="Optional path to save flight.csv")
+    trial_p.set_defaults(func=lambda args: cmd_trial(_build_base_url(args), args.duration, args.out))
 
     csv_p = sub.add_parser("flight-csv", help="Download recent flight blackbox CSV")
     csv_p.add_argument("--out", help="Save CSV to file instead of stdout")
+    csv_p.set_defaults(func=lambda args: cmd_flight_csv(_build_base_url(args), args.out))
 
     # NEXT ROUND (4.c.2): Uncomment subparsers for diag, selftest, sim, and map in Round 2
     # sub.add_parser("diag", help="Print wiring check, dual-IMU comparison & warnings")
@@ -173,22 +187,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    base_url = f"http://{args.host}:{args.port}"
-    if args.cmd == "status":
-        return cmd_status(base_url)
-    if args.cmd == "estop":
-        _print_json(_request(base_url, "POST", "/estop"))
-        return 0
-    if args.cmd == "reset-estop":
-        _print_json(_request(base_url, "POST", "/reset_estop"))
-        return 0
-    if args.cmd == "tune":
-        return cmd_tune(base_url, args)
-    if args.cmd == "trial":
-        return cmd_trial(base_url, args.duration, args.out)
-    if args.cmd == "flight-csv":
-        return cmd_flight_csv(base_url, args.out)
-    return 1
+    return int(args.func(args))
 
 
 if __name__ == "__main__":

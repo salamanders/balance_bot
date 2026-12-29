@@ -1,63 +1,83 @@
 #include "balance_core.hpp"
 
 #include <array>
-#include <cassert>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <fstream>
 #include <limits>
+#include <string>
+#include <string_view>
 
 using balance::BalanceCore;
 using balance::HostCommand;
+using balance::ParseResult;
 using balance::PidConfig;
+using namespace std::chrono_literals;
 
 namespace {
+
+void check_failed(const char* expr, int line) {
+    std::fprintf(stderr, "CHECK failed at line %d: %s\n", line, expr);
+    std::exit(1);
+}
+
+#define CHECK(expr)                                                                                \
+    do {                                                                                           \
+        if (!(expr)) {                                                                             \
+            check_failed(#expr, __LINE__);                                                         \
+        }                                                                                          \
+    } while (false)
+
+constexpr auto kTick = std::chrono::duration<float>{0.01F};
 
 void test_mvp_safety_deadman_and_phone_imu() {
     // 1. Disarmed on boot
     BalanceCore core{};
-    auto out = core.step(0.01F, 100);
-    assert(!out.drivers_enabled);
-    assert(std::fabs(out.left_pwm) < 1e-5F && std::fabs(out.right_pwm) < 1e-5F);
+    auto out = core.step(kTick, 100ms);
+    CHECK(!out.drivers_enabled);
+    CHECK(std::fabs(out.left_pwm) < 1e-5F && std::fabs(out.right_pwm) < 1e-5F);
 
     // 2. Arm via USB CMD with Pixel 4 tilt (+5 deg) + gyro (+10 dps) -> drives forward
-    assert(balance::parse_usb_line("CMD,0.0,0.0,1,5.0,10.0,0.0", 100, core));
-    out = core.step(0.01F, 110);
-    assert(out.drivers_enabled);
-    assert(out.left_pwm > 18.0F && out.right_pwm > 18.0F);
+    CHECK(balance::parse_usb_line("CMD,0.0,0.0,1,5.0,10.0,0.0", 100ms, core) == ParseResult::kOk);
+    out = core.step(kTick, 110ms);
+    CHECK(out.drivers_enabled);
+    CHECK(out.left_pwm > 18.0F && out.right_pwm > 18.0F);
 
     // 3. Deadman switch disarms automatically if Pixel 4 stops heartbeating (> 250 ms)
-    out = core.step(0.01F, 400);
-    assert(out.deadman_expired);
-    assert(!out.drivers_enabled);
-    assert(std::fabs(out.left_pwm) < 1e-5F && std::fabs(out.right_pwm) < 1e-5F);
+    out = core.step(kTick, 400ms);
+    CHECK(out.deadman_expired);
+    CHECK(!out.drivers_enabled);
+    CHECK(std::fabs(out.left_pwm) < 1e-5F && std::fabs(out.right_pwm) < 1e-5F);
 
     // 4. Crash cutoff latches > 50 deg until explicitly disarmed
-    assert(balance::parse_usb_line("CMD,0.0,0.0,1,60.0,150.0,0.0", 500, core));
-    out = core.step(0.01F, 500);
-    assert(out.crashed);
-    assert(!out.drivers_enabled);
+    CHECK(balance::parse_usb_line("CMD,0.0,0.0,1,60.0,150.0,0.0", 500ms, core) == ParseResult::kOk);
+    out = core.step(kTick, 500ms);
+    CHECK(out.crashed);
+    CHECK(!out.drivers_enabled);
 
     // Still latched even when stood back upright while still armed
-    assert(balance::parse_usb_line("CMD,0.0,0.0,1,0.0,0.0,0.0", 520, core));
-    out = core.step(0.01F, 520);
-    assert(out.crashed);
-    assert(!out.drivers_enabled);
+    CHECK(balance::parse_usb_line("CMD,0.0,0.0,1,0.0,0.0,0.0", 520ms, core) == ParseResult::kOk);
+    out = core.step(kTick, 520ms);
+    CHECK(out.crashed);
+    CHECK(!out.drivers_enabled);
 
     // Disarm clears latch once upright
-    assert(balance::parse_usb_line("CMD,0.0,0.0,0,0.0,0.0,0.0", 530, core));
-    assert(balance::parse_usb_line("CMD,0.0,0.0,1,2.0,0.0,0.0", 540, core));
-    out = core.step(0.01F, 545);
-    assert(!out.crashed);
-    assert(out.drivers_enabled);
+    CHECK(balance::parse_usb_line("CMD,0.0,0.0,0,0.0,0.0,0.0", 530ms, core) == ParseResult::kOk);
+    CHECK(balance::parse_usb_line("CMD,0.0,0.0,1,2.0,0.0,0.0", 540ms, core) == ParseResult::kOk);
+    out = core.step(kTick, 545ms);
+    CHECK(!out.crashed);
+    CHECK(out.drivers_enabled);
 
     // 5. Stale Phone-IMU stream (> 60 ms + 11 ticks without phone IMU fields) disarms safely
-    for (uint64_t i = 0; i < 18; ++i) {
-        const uint64_t t = 560 + (i * 10);
-        assert(balance::parse_usb_line("CMD,0.0,0.0,1", t, core));
-        out = core.step(0.01F, t);
+    for (int64_t i = 0; i < 18; ++i) {
+        const auto t = std::chrono::milliseconds{560 + (i * 10)};
+        CHECK(balance::parse_usb_line("CMD,0.0,0.0,1", t, core) == ParseResult::kOk);
+        out = core.step(kTick, t);
     }
-    assert(!out.drivers_enabled);
+    CHECK(!out.drivers_enabled);
 }
 
 void test_mvp_nan_inf_and_tune_validation() {
@@ -65,32 +85,82 @@ void test_mvp_nan_inf_and_tune_validation() {
     const float nan = std::numeric_limits<float>::quiet_NaN();
     const float inf = std::numeric_limits<float>::infinity();
 
-    assert(!balance::parse_usb_line(nullptr, 100, core));
-    assert(!balance::parse_usb_line("", 100, core));
-    assert(!balance::parse_usb_line("CMD,nan,0.0,1,0.0", 100, core));
-    assert(!balance::parse_usb_line("CMD,0.0,inf,1,0.0", 100, core));
-    assert(!balance::parse_usb_line("CMD,0.0,0.0,2,0.0", 100, core));
-    assert(!balance::parse_usb_line("CMD,0.0,0.0,1,nan", 100, core));
-    assert(!balance::parse_usb_line("TUNE,-5.0,0.0,0.5", 100, core));
-    assert(!balance::parse_usb_line("TUNE,10.0,nan,0.5", 100, core));
-    assert(!balance::parse_usb_line("TUNE,10.0,0.0,0.5,0.0,120.0", 100, core));
-    assert(!balance::parse_usb_line("STOPX", 100, core));
+    CHECK(balance::parse_usb_line("", 100ms, core) == ParseResult::kEmptyOrTooLong);
+    CHECK(balance::parse_usb_line("CMD,nan,0.0,1,0.0", 100ms, core) == ParseResult::kBadFormat);
+    CHECK(balance::parse_usb_line("CMD,0.0,inf,1,0.0", 100ms, core) == ParseResult::kBadFormat);
+    CHECK(balance::parse_usb_line("CMD,0.0,0.0,2,0.0", 100ms, core) == ParseResult::kBadFormat);
+    CHECK(balance::parse_usb_line("CMD,0.0,0.0,1,nan", 100ms, core) == ParseResult::kBadFormat);
+    CHECK(balance::parse_usb_line("TUNE,-5.0,0.0,0.5", 100ms, core) == ParseResult::kInvalidValue);
+    CHECK(balance::parse_usb_line("TUNE,10.0,nan,0.5", 100ms, core) == ParseResult::kBadFormat);
+    CHECK(balance::parse_usb_line("TUNE,10.0,0.0,0.5,0.0,120.0", 100ms, core) ==
+          ParseResult::kInvalidValue);
+    CHECK(balance::parse_usb_line("STOPX", 100ms, core) == ParseResult::kUnknownCommand);
 
     HostCommand bad_cmd{};
     bad_cmd.velocity = nan;
     bad_cmd.armed = true;
     const bool accepted_nan = core.apply_command(bad_cmd);
-    assert(!accepted_nan);
+    CHECK(!accepted_nan);
 
     PidConfig bad_cfg{};
     bad_cfg.kp = inf;
     const bool accepted_inf = core.set_config(bad_cfg);
-    assert(!accepted_inf);
+    CHECK(!accepted_inf);
 
     // Live TUNE updates gains cleanly
-    assert(balance::parse_usb_line("TUNE,14.5,0.2,1.1,-1.5,20.0", 120, core));
-    assert(std::fabs(core.config().kp - 14.5F) < 1e-4F);
-    assert(std::fabs(core.config().target_angle_deg - (-1.5F)) < 1e-4F);
+    CHECK(balance::parse_usb_line("TUNE,14.5,0.2,1.1,-1.5,20.0", 120ms, core) == ParseResult::kOk);
+    CHECK(std::fabs(core.config().kp - 14.5F) < 1e-4F);
+    CHECK(std::fabs(core.config().target_angle_deg - (-1.5F)) < 1e-4F);
+}
+
+void test_shared_wire_vectors() {
+    std::ifstream file(WIRE_VECTORS_PATH);
+    CHECK(file.is_open());
+    std::string line;
+    size_t checked = 0;
+
+    while (std::getline(file, line)) {
+        if (line.empty() || line.starts_with('#')) {
+            continue;
+        }
+        const size_t sep1 = line.find('|');
+        CHECK(sep1 != std::string::npos);
+        const std::string_view kind = std::string_view{line}.substr(0, sep1);
+        const std::string_view rest = std::string_view{line}.substr(sep1 + 1);
+
+        BalanceCore core{};
+        if (kind == "CMD_OK") {
+            CHECK(balance::parse_usb_line(rest, 100ms, core) == ParseResult::kOk);
+            ++checked;
+        } else if (kind == "CMD_BAD") {
+            CHECK(balance::parse_usb_line(rest, 100ms, core) != ParseResult::kOk);
+            ++checked;
+        } else if (kind == "TEL_FMT") {
+            const size_t sep2 = rest.find('|');
+            CHECK(sep2 != std::string::npos);
+            const std::string_view expected = rest.substr(sep2 + 1);
+            const balance::ReflexOutput sample{
+                .pitch_deg = 2.35F,
+                .pitch_rate_dps = -12.40F,
+                .yaw_rate_dps = 0.50F,
+                .left_pwm = 24.5F,
+                .right_pwm = 24.5F,
+                .drivers_enabled = true,
+                .crashed = false,
+                .consecutive_imu_errors = 0,
+            };
+            std::array<char, 128> buf{};
+            const int n = balance::format_telemetry(sample, buf);
+            CHECK(n > 0);
+            std::string_view actual{buf.data(), static_cast<size_t>(n)};
+            if (actual.ends_with('\n')) {
+                actual.remove_suffix(1);
+            }
+            CHECK(actual == expected);
+            ++checked;
+        }
+    }
+    CHECK(checked >= 10);
 }
 
 /* NEXT ROUND (5.c & 1.h-1.m): 10k USB parser fuzz test, 1,000-tick inverted-pendulum physics sim,
@@ -162,6 +232,7 @@ void test_phone_usb_pendulum_sim_stabilizes() {
 int main() {
     test_mvp_safety_deadman_and_phone_imu();
     test_mvp_nan_inf_and_tune_validation();
+    test_shared_wire_vectors();
     std::printf("Round-1 MVP BalanceCore unit tests passed.\n");
     return 0;
 }

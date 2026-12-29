@@ -5,6 +5,7 @@ import fi.iki.elonen.NanoHTTPD
 import info.benjaminhill.balancescooter.protocol.PicoTelemetry
 import info.benjaminhill.balancescooter.protocol.SafetyGate
 import info.benjaminhill.balancescooter.protocol.TuneSettings
+import info.benjaminhill.balancescooter.protocol.toFiniteFloatOrNull
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -61,52 +62,63 @@ class DeadmanHttpServer(
     private val snapshotProvider: () -> ScooterSnapshot,
     private val onTuneRequest: (TuneSettings) -> Unit,
     private val onImmediateStop: () -> Unit,
-) : NanoHTTPD(port), AutoCloseable {
-
+) : NanoHTTPD(port),
+    AutoCloseable {
     override fun serve(session: IHTTPSession): Response {
         val path = session.uri
         val now = SystemClock.elapsedRealtime()
 
-        // Kotlin 2.2/2.5 guard conditions in `when` keep HTTP routing flat and readable
         return when (session.method) {
-            Method.GET if path == "/" ->
+            Method.GET if path == "/" -> {
                 newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", HTML_UI)
-            Method.GET if path == "/flight.csv" ->
+            }
+
+            Method.GET if path == "/status" -> {
+                jsonOk(statusJson(now))
+            }
+
+            Method.GET if path == "/flight.csv" -> {
                 newFixedLengthResponse(Response.Status.OK, "text/csv; charset=utf-8", blackbox.toCsv())
+            }
+
             Method.POST if path == "/flight/clear" -> {
                 blackbox.clear()
                 jsonOk(statusJson(now))
             }
+
             Method.POST if path == "/heartbeat" -> {
                 safetyGate.receiveHeartbeat(now)
                 jsonOk(statusJson(now))
             }
+
             Method.POST if path == "/release" -> {
                 safetyGate.release()
                 onImmediateStop()
                 jsonOk(statusJson(now))
             }
+
             Method.POST if path == "/estop" -> {
                 safetyGate.triggerEstop()
                 onImmediateStop()
                 jsonOk(statusJson(now))
             }
+
             Method.POST if path == "/reset_estop" -> {
                 safetyGate.resetEstop()
                 jsonOk(statusJson(now))
             }
+
             Method.POST if path == "/tune" -> {
-                val cur = snapshotProvider().tune
-                val updated = TuneSettings(
-                    kp = session.floatParam("kp") ?: cur.kp,
-                    ki = session.floatParam("ki") ?: cur.ki,
-                    kd = session.floatParam("kd") ?: cur.kd,
-                    targetDeg = session.floatParam("target") ?: cur.targetDeg,
-                    minPwm = session.floatParam("min_pwm") ?: cur.minPwm,
-                )
+                val updated =
+                    parseTuneParams(session.parameters, snapshotProvider().tune)
+                        ?: return jsonError(
+                            Response.Status.BAD_REQUEST,
+                            "Invalid /tune parameter (must be finite, gains >= 0, min_pwm in 0..95)",
+                        )
                 onTuneRequest(updated)
                 jsonOk(statusJson(now))
             }
+
             /* NEXT ROUND (4.b.4, 4.b.5, 4.b.6): /drive, /diag, /map, /sim, and /selftest endpoints
             Method.GET if path == "/diag" -> jsonOk(diagJson(now))
             Method.POST if path == "/drive" -> {
@@ -138,7 +150,9 @@ class DeadmanHttpServer(
                 jsonOk(diagJson(now))
             }
             */
-            else -> jsonOk(statusJson(now))
+            else -> {
+                jsonError(Response.Status.NOT_FOUND, "Unknown endpoint: ${session.method} $path")
+            }
         }
     }
 
@@ -162,12 +176,12 @@ class DeadmanHttpServer(
 
     private fun statusJson(nowMs: Long): String = encodeStatusJson(buildStatusResponse(nowMs))
 
-    private fun jsonOk(body: String): Response =
-        newFixedLengthResponse(Response.Status.OK, "application/json", body)
+    private fun jsonOk(body: String): Response = newFixedLengthResponse(Response.Status.OK, "application/json", body)
 
-    private fun IHTTPSession.param(key: String): String? = parameters[key]?.firstOrNull()
-
-    private fun IHTTPSession.floatParam(key: String): Float? = param(key)?.toFloatOrNull()
+    private fun jsonError(
+        status: Response.Status,
+        message: String,
+    ): Response = newFixedLengthResponse(status, "application/json", """{"error":"${message.replace("\"", "'")}"}""")
 
     override fun close() {
         stop()
@@ -178,7 +192,27 @@ class DeadmanHttpServer(
 
         internal fun encodeStatusJson(status: StatusResponse): String = json.encodeToString(status)
 
-        private val HTML_UI = """
+        internal fun parseTuneParams(
+            params: Map<String, List<String>>,
+            current: TuneSettings,
+        ): TuneSettings? {
+            fun resolve(
+                key: String,
+                fallback: Float,
+            ): Float? {
+                val raw = params[key]?.firstOrNull() ?: return fallback
+                return raw.toFiniteFloatOrNull()
+            }
+            val kp = resolve("kp", current.kp) ?: return null
+            val ki = resolve("ki", current.ki) ?: return null
+            val kd = resolve("kd", current.kd) ?: return null
+            val targetDeg = resolve("target", current.targetDeg) ?: return null
+            val minPwm = resolve("min_pwm", current.minPwm) ?: return null
+            return TuneSettings.validatedOrNull(kp, ki, kd, targetDeg, minPwm)
+        }
+
+        private val HTML_UI =
+            """
             <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
             <title>Pixel Scooter Deadman</title>
             <style>
@@ -207,6 +241,6 @@ class DeadmanHttpServer(
               ['mouseup','mouseleave','touchend','touchcancel'].forEach(ev=>hold.addEventListener(ev,stop));
               setInterval(()=>{if(!timer)refreshStatus();},600); refreshStatus();
             </script></body></html>
-        """.trimIndent()
+            """.trimIndent()
     }
 }
