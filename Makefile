@@ -1,24 +1,26 @@
-.PHONY: install lint format run check test typecheck
+.PHONY: setup pico-test pico-uf2 android-test android-apk check clean
 
-install:
-	uv sync
+PICO_SDK_PATH ?= $(HOME)/.local/share/pico-sdk
 
-lint:
-	uv run ruff check src tests
-	uv run mypy src
+setup:
+	bash scripts/bootstrap_env.sh
 
-typecheck:
-	uv run mypy src
+pico-test:
+	cmake -S pico -B pico/build-host -GNinja -DPICO_HOST_TESTS_ONLY=ON
+	cmake --build pico/build-host
+	ctest --test-dir pico/build-host --output-on-failure
 
-format:
-	uv run ruff format src tests
+pico-uf2:
+	PICO_SDK_PATH="$(PICO_SDK_PATH)" cmake -S pico -B pico/build-uf2 -GNinja
+	cmake --build pico/build-uf2
 
-test:
-	uv run pytest tests/
+android-test:
+	cd android && ./gradlew testDebugUnitTest --no-daemon
 
-check: lint test
-	uv run ruff format --check src tests
+android-apk:
+	cd android && ./gradlew assembleDebug --no-daemon
 
-run:
-	uv run balance-bot --allow-mocks
+check: pico-test pico-uf2 android-test android-apk
 
+clean:
+	rm -rf pico/build-host pico/build-uf2 android/app/build android/build
