@@ -2,6 +2,7 @@
 
 Two-wheel self-balancing robot pairing a **Raspberry Pi Pico W (C++ 100 Hz reflex loop)** with a **Google Pixel 4 (USB brain, port-8090 Deadman web switch, ARCore 6-DoF SLAM, and YOLOE-11s floor-hazard grid)**.
 
+* **Architecture & hardware decision log (read first for agents resuming work):** [`RESEARCH.md`](RESEARCH.md)
 * Legacy Raspberry Pi + PiconZero Python stack is preserved in [`archive/python/`](archive/python/).
 * Engineering rules & safety invariants: [`AGENTS.md`](AGENTS.md) | Experiment log: [`JOURNAL.md`](JOURNAL.md) | 3D wheels/mounts: [`printed_parts/`](printed_parts/).
 
