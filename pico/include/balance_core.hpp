@@ -2,6 +2,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <string_view>
 
 namespace balance {
 
@@ -133,12 +135,16 @@ class BalanceCore {
     */
 
   private:
-    static float clamp(float v, float lo, float hi);
+    struct PhoneImuReading {
+        float pitch_deg = 0.0F;
+        float pitch_rate_dps = 0.0F;
+        float yaw_rate_dps = 0.0F;
+    };
+
     static float apply_deadband(float pwm, float min_visible);
     static bool is_valid_config(const PidConfig& cfg);
 
-    bool read_fresh_phone_imu(float dt_sec, uint64_t now_ms, float& out_pitch_deg,
-                              float& out_pitch_rate_dps, float& out_yaw_rate_dps);
+    std::optional<PhoneImuReading> read_fresh_phone_imu(float dt_sec, uint64_t now_ms);
 
     PidConfig cfg_;
     HostCommand last_cmd_{};
@@ -158,10 +164,13 @@ class BalanceCore {
     float derived_phone_rate_dps_ = 0.0F;
 };
 
-// Zero-allocation ASCII line parser for Round-1 MVP USB CDC commands from Pixel 4:
+// Zero-allocation C++20 string_view parser for Round-1 MVP USB CDC commands from Pixel 4:
 //   CMD,<vel>,<turn>,<armed>,<phone_pitch>[,<phone_pitch_rate>,<phone_yaw_rate>]
 //   TUNE,<kp>,<ki>,<kd>[,<target_deg>[,<min_pwm>]]
 //   STOP
-bool parse_usb_line(const char* line, uint64_t now_ms, BalanceCore& core);
+bool parse_usb_line(std::string_view line, uint64_t now_ms, BalanceCore& core);
+inline bool parse_usb_line(std::nullptr_t, uint64_t, BalanceCore&) {
+    return false;
+}
 
 } // namespace balance

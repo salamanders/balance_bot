@@ -1,7 +1,10 @@
 #include "balance_core.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
+#include <string_view>
 
 #include "hardware/gpio.h"
 #include "hardware/pwm.h"
@@ -39,7 +42,7 @@ void set_hbridge_channel(uint pin_in1, uint pin_in2, float percent) {
         pwm_set_gpio_level(pin_in2, 0);
         return;
     }
-    const float clamped = (percent < -100.0F) ? -100.0F : ((percent > 100.0F) ? 100.0F : percent);
+    const float clamped = std::clamp(percent, -100.0F, 100.0F);
     const float scaled = (std::fabs(clamped) / 100.0F) * static_cast<float>(kPwmWrap);
     const auto duty = static_cast<uint16_t>(scaled);
     if (clamped > 0.05F) {
@@ -176,8 +179,9 @@ int main() {
     watchdog_enable(kWatchdogTimeoutMs, true);
 
     balance::BalanceCore core{};
-    char line_buf[balance::BalanceCore::kMaxUsbLineBytes]{};
+    std::array<char, balance::BalanceCore::kMaxUsbLineBytes> line_buf{};
     size_t line_len = 0;
+    bool discard_line = false;
 
     absolute_time_t next_tick = make_timeout_time_ms(10);
     uint64_t last_us = to_us_since_boot(get_absolute_time());
@@ -187,16 +191,19 @@ int main() {
         int ch = getchar_timeout_us(0);
         while (ch != PICO_ERROR_TIMEOUT) {
             if (ch == '\n' || ch == '\r') {
-                if (line_len > 0) {
-                    line_buf[line_len] = '\0';
+                if (!discard_line && line_len > 0) {
                     const uint64_t now_ms = to_ms_since_boot(get_absolute_time());
-                    balance::parse_usb_line(line_buf, now_ms, core);
-                    line_len = 0;
+                    balance::parse_usb_line(std::string_view{line_buf.data(), line_len}, now_ms,
+                                            core);
                 }
-            } else if (line_len + 1 < sizeof(line_buf)) {
-                line_buf[line_len++] = static_cast<char>(ch);
-            } else {
                 line_len = 0;
+                discard_line = false;
+            } else if (!discard_line) {
+                if (line_len + 1 < line_buf.size()) {
+                    line_buf[line_len++] = static_cast<char>(ch);
+                } else {
+                    discard_line = true;
+                }
             }
             ch = getchar_timeout_us(0);
         }

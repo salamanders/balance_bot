@@ -1,51 +1,62 @@
 #include "balance_core.hpp"
 
+#include <algorithm>
+#include <charconv>
 #include <cmath>
-#include <cstdlib>
-#include <cstring>
+#include <system_error>
 
 namespace balance {
 
 namespace {
 
-bool parse_next_float(const char*& cursor, float& out_val, bool allow_end) {
-    if (cursor == nullptr || *cursor == '\0') {
-        return false;
+std::optional<std::string_view> consume_token(std::string_view& sv) {
+    if (sv.empty()) {
+        return std::nullopt;
     }
-    char* end = nullptr;
-    const float val = std::strtof(cursor, &end);
-    if (end == cursor || !std::isfinite(val)) {
-        return false;
+    const size_t comma = sv.find(',');
+    if (comma == std::string_view::npos) {
+        const auto tok = sv;
+        sv = {};
+        return tok;
     }
-    if (*end == ',') {
-        cursor = end + 1;
-        out_val = val;
-        return true;
-    }
-    if (*end == '\0' && allow_end) {
-        cursor = end;
-        out_val = val;
-        return true;
-    }
-    return false;
+    const auto tok = sv.substr(0, comma);
+    sv.remove_prefix(comma + 1);
+    return tok;
 }
 
-bool parse_next_bit(const char*& cursor, bool& out_bit, bool allow_end) {
-    if (cursor == nullptr || (*cursor != '0' && *cursor != '1')) {
+std::optional<float> consume_float(std::string_view& sv) {
+    const auto tok = consume_token(sv);
+    if (!tok || tok->empty()) {
+        return std::nullopt;
+    }
+    const char* begin = tok->data();
+    const char* const end = begin + tok->size();
+    if (*begin == '+') {
+        ++begin;
+    }
+    if (begin == end) {
+        return std::nullopt;
+    }
+    float val = 0.0F;
+    const auto [ptr, ec] = std::from_chars(begin, end, val);
+    if (ec != std::errc{} || ptr != end || !std::isfinite(val)) {
+        return std::nullopt;
+    }
+    return val;
+}
+
+std::optional<bool> consume_bit(std::string_view& sv) {
+    const auto tok = consume_token(sv);
+    if (!tok || tok->size() != 1) {
+        return std::nullopt;
+    }
+    if ((*tok)[0] == '0') {
         return false;
     }
-    const bool bit = (*cursor == '1');
-    ++cursor;
-    if (*cursor == ',') {
-        ++cursor;
-        out_bit = bit;
+    if ((*tok)[0] == '1') {
         return true;
     }
-    if (*cursor == '\0' && allow_end) {
-        out_bit = bit;
-        return true;
-    }
-    return false;
+    return std::nullopt;
 }
 
 } // namespace
@@ -78,7 +89,7 @@ bool BalanceCore::set_config(const PidConfig& cfg) {
         return false;
     }
     cfg_ = cfg;
-    integral_term_ = clamp(integral_term_, -cfg_.integral_limit, cfg_.integral_limit);
+    integral_term_ = std::clamp(integral_term_, -cfg_.integral_limit, cfg_.integral_limit);
     return true;
 }
 
@@ -110,8 +121,8 @@ bool BalanceCore::apply_command(const HostCommand& cmd) {
     }
 
     last_cmd_ = cmd;
-    last_cmd_.velocity = clamp(cmd.velocity, -1.0F, 1.0F);
-    last_cmd_.turn_rate = clamp(cmd.turn_rate, -1.0F, 1.0F);
+    last_cmd_.velocity = std::clamp(cmd.velocity, -1.0F, 1.0F);
+    last_cmd_.turn_rate = std::clamp(cmd.turn_rate, -1.0F, 1.0F);
     return true;
 }
 
@@ -122,21 +133,22 @@ void BalanceCore::emergency_stop() {
     integral_term_ = 0.0F;
 }
 
-bool BalanceCore::read_fresh_phone_imu(float dt_sec, uint64_t now_ms, float& out_pitch_deg,
-                                       float& out_pitch_rate_dps, float& out_yaw_rate_dps) {
+std::optional<BalanceCore::PhoneImuReading> BalanceCore::read_fresh_phone_imu(float dt_sec,
+                                                                              uint64_t now_ms) {
     if (!last_cmd_.has_phone_imu || !has_prev_phone_pitch_ || now_ms < last_phone_packet_ms_ ||
         (now_ms - last_phone_packet_ms_) > kMaxPhoneImuAgeMs) {
-        return false;
+        return std::nullopt;
     }
     const float pitch_rate =
         last_cmd_.has_phone_rates ? last_cmd_.phone_pitch_rate_dps : derived_phone_rate_dps_;
     if (now_ms > last_phone_packet_ms_) {
         phone_propagated_pitch_deg_ += pitch_rate * dt_sec;
     }
-    out_pitch_deg = phone_propagated_pitch_deg_;
-    out_pitch_rate_dps = pitch_rate;
-    out_yaw_rate_dps = last_cmd_.has_phone_rates ? last_cmd_.phone_yaw_rate_dps : 0.0F;
-    return true;
+    return PhoneImuReading{
+        .pitch_deg = phone_propagated_pitch_deg_,
+        .pitch_rate_dps = pitch_rate,
+        .yaw_rate_dps = last_cmd_.has_phone_rates ? last_cmd_.phone_yaw_rate_dps : 0.0F,
+    };
 }
 
 ReflexOutput BalanceCore::step(float dt_sec, uint64_t now_ms) {
@@ -146,14 +158,11 @@ ReflexOutput BalanceCore::step(float dt_sec, uint64_t now_ms) {
     }
 
     // 1. Phone-IMU over USB (100 Hz gyro propagation + 60 ms staleness guard)
-    float sample_pitch = pitch_deg_;
-    float sample_pitch_rate = pitch_rate_dps_;
-    float sample_yaw_rate = yaw_rate_dps_;
-    if (read_fresh_phone_imu(dt_sec, now_ms, sample_pitch, sample_pitch_rate, sample_yaw_rate)) {
+    if (const auto sample = read_fresh_phone_imu(dt_sec, now_ms)) {
         consecutive_imu_errors_ = 0;
-        pitch_deg_ = sample_pitch;
-        pitch_rate_dps_ = sample_pitch_rate;
-        yaw_rate_dps_ = sample_yaw_rate;
+        pitch_deg_ = sample->pitch_deg;
+        pitch_rate_dps_ = sample->pitch_rate_dps;
+        yaw_rate_dps_ = sample->yaw_rate_dps;
     } else {
         ++consecutive_imu_errors_;
     }
@@ -193,8 +202,8 @@ ReflexOutput BalanceCore::step(float dt_sec, uint64_t now_ms) {
     // 3. Round-1 MVP stationary 100 Hz PID + gyro-rate derivative + stiction deadband
     const float error = pitch_deg_ - cfg_.target_angle_deg;
 
-    integral_term_ += cfg_.ki * error * dt_sec;
-    integral_term_ = clamp(integral_term_, -cfg_.integral_limit, cfg_.integral_limit);
+    integral_term_ = std::clamp(integral_term_ + (cfg_.ki * error * dt_sec), -cfg_.integral_limit,
+                                cfg_.integral_limit);
 
     const float pid_out = (cfg_.kp * error) + integral_term_ + (cfg_.kd * pitch_rate_dps_);
 
@@ -215,7 +224,7 @@ ReflexOutput BalanceCore::step(float dt_sec, uint64_t now_ms) {
         return out;
     }
 
-    const float clamped_pwm = clamp(sym_pwm, -100.0F, 100.0F);
+    const float clamped_pwm = std::clamp(sym_pwm, -100.0F, 100.0F);
     out.left_pwm = clamped_pwm;
     out.right_pwm = clamped_pwm;
     out.drivers_enabled = true;
@@ -236,7 +245,7 @@ ImuSample BalanceCore::step_sim_pendulum(float dt_sec) {
                         (kFrictionDamp * sim_omega_dps_);
 
     sim_omega_dps_ += alpha * dt_sec;
-    sim_theta_deg_ = clamp(sim_theta_deg_ + (sim_omega_dps_ * dt_sec), -65.0F, 65.0F);
+    sim_theta_deg_ = std::clamp(sim_theta_deg_ + (sim_omega_dps_ * dt_sec), -65.0F, 65.0F);
     sim_yaw_dps_ = (0.7F * sim_yaw_dps_) + (0.9F * diff_pwm);
 
     ImuSample s{};
@@ -276,9 +285,7 @@ void BalanceCore::update_dual_imu_check() {
 
 void BalanceCore::apply_motor_mapping(float& left_pwm, float& right_pwm) const {
     if (map_.swap_left_right_motors) {
-        const float tmp = left_pwm;
-        left_pwm = right_pwm;
-        right_pwm = tmp;
+        std::swap(left_pwm, right_pwm);
     }
     if (map_.invert_left_motor) {
         left_pwm = -left_pwm;
@@ -343,16 +350,6 @@ ReflexOutput BalanceCore::run_self_test_tick(const ImuSample& sample, bool drv_f
 }
 */
 
-float BalanceCore::clamp(float v, float lo, float hi) {
-    if (v < lo) {
-        return lo;
-    }
-    if (v > hi) {
-        return hi;
-    }
-    return v;
-}
-
 float BalanceCore::apply_deadband(float pwm, float min_visible) {
     if (min_visible <= 0.0F || std::fabs(pwm) < 0.05F) {
         return pwm;
@@ -361,105 +358,100 @@ float BalanceCore::apply_deadband(float pwm, float min_visible) {
     return std::copysign(mag, pwm);
 }
 
-bool parse_usb_line(const char* line, uint64_t now_ms, BalanceCore& core) {
-    if (line == nullptr) {
-        return false;
-    }
-    const size_t len = strnlen(line, BalanceCore::kMaxUsbLineBytes);
-    if (len == 0 || len == BalanceCore::kMaxUsbLineBytes) {
+bool parse_usb_line(std::string_view line, uint64_t now_ms, BalanceCore& core) {
+    if (line.empty() || line.size() >= BalanceCore::kMaxUsbLineBytes || line.ends_with(',')) {
         return false;
     }
 
-    if (std::strcmp(line, "STOP") == 0) {
+    if (line == "STOP") {
         core.emergency_stop();
         return true;
     }
 
     /* NEXT ROUND (1.j, 1.k, 1.l, 1.m): PING, DIAG, SELFTEST, SIM, and MAP USB commands
-    if (std::strcmp(line, "PING") == 0) { out_is_ping = true; return true; }
-    if (std::strcmp(line, "DIAG") == 0) { if (out_is_diag != nullptr) *out_is_diag = true; return
-    true; } if (std::strcmp(line, "SELFTEST") == 0) { return core.start_self_test(); } if
-    (std::strncmp(line, "SIM,", 4) == 0) { const char* cursor = line + 4; bool enable = false; if
-    (!parse_next_bit(cursor, enable, true) || *cursor != '\0') return false;
-        core.set_sim_mode(enable);
+    if (line == "PING") { out_is_ping = true; return true; }
+    if (line == "DIAG") { if (out_is_diag != nullptr) *out_is_diag = true; return true; }
+    if (line == "SELFTEST") { return core.start_self_test(); }
+    if (line.starts_with("SIM,")) {
+        line.remove_prefix(4);
+        const auto en = consume_bit(line);
+        if (!en || !line.empty()) return false;
+        core.set_sim_mode(*en);
         return true;
     }
-    if (std::strncmp(line, "MAP,", 4) == 0) {
-        const char* cursor = line + 4;
-        HardwareMapping m{};
-        if (!parse_next_bit(cursor, m.invert_pitch, false) ||
-            !parse_next_bit(cursor, m.swap_xy_axes, false) ||
-            !parse_next_bit(cursor, m.invert_left_motor, false) ||
-            !parse_next_bit(cursor, m.invert_right_motor, false) ||
-            !parse_next_bit(cursor, m.swap_left_right_motors, true) || *cursor != '\0') {
-            return false;
-        }
-        core.set_mapping(m);
+    if (line.starts_with("MAP,")) {
+        line.remove_prefix(4);
+        const auto ip = consume_bit(line), xy = consume_bit(line);
+        const auto il = consume_bit(line), ir = consume_bit(line), slr = consume_bit(line);
+        if (!ip || !xy || !il || !ir || !slr || !line.empty()) return false;
+        core.set_mapping(HardwareMapping{*ip, *xy, *il, *ir, *slr});
         return true;
     }
     */
 
-    if (std::strncmp(line, "CMD,", 4) == 0) {
-        const char* cursor = line + 4;
-        float vel = 0.0F;
-        float turn = 0.0F;
-        bool armed = false;
-        float phone_pitch = 0.0F;
-        float phone_pitch_rate = 0.0F;
-        float phone_yaw_rate = 0.0F;
-        bool has_phone_imu = false;
-        bool has_phone_rates = false;
-
-        if (!parse_next_float(cursor, vel, false) || !parse_next_float(cursor, turn, false) ||
-            !parse_next_bit(cursor, armed, true)) {
-            return false;
-        }
-        if (*cursor != '\0') {
-            if (!parse_next_float(cursor, phone_pitch, true)) {
-                return false;
-            }
-            has_phone_imu = true;
-        }
-        if (*cursor != '\0') {
-            if (!parse_next_float(cursor, phone_pitch_rate, false) ||
-                !parse_next_float(cursor, phone_yaw_rate, true)) {
-                return false;
-            }
-            has_phone_rates = true;
-        }
-        if (*cursor != '\0') {
+    if (line.starts_with("CMD,")) {
+        line.remove_prefix(4);
+        const auto vel = consume_float(line);
+        const auto turn = consume_float(line);
+        const auto armed = consume_bit(line);
+        if (!vel || !turn || !armed) {
             return false;
         }
 
-        HostCommand cmd{};
-        cmd.velocity = vel;
-        cmd.turn_rate = turn;
-        cmd.armed = armed;
-        cmd.phone_pitch_deg = phone_pitch;
-        cmd.phone_pitch_rate_dps = phone_pitch_rate;
-        cmd.phone_yaw_rate_dps = phone_yaw_rate;
-        cmd.has_phone_imu = has_phone_imu;
-        cmd.has_phone_rates = has_phone_rates;
-        cmd.timestamp_ms = now_ms;
-        return core.apply_command(cmd);
+        HostCommand cmd{
+            .velocity = *vel,
+            .turn_rate = *turn,
+            .armed = *armed,
+            .timestamp_ms = now_ms,
+        };
+        if (!line.empty()) {
+            const auto pitch = consume_float(line);
+            if (!pitch) {
+                return false;
+            }
+            cmd.phone_pitch_deg = *pitch;
+            cmd.has_phone_imu = true;
+        }
+        if (!line.empty()) {
+            const auto pitch_rate = consume_float(line);
+            const auto yaw_rate = consume_float(line);
+            if (!pitch_rate || !yaw_rate) {
+                return false;
+            }
+            cmd.phone_pitch_rate_dps = *pitch_rate;
+            cmd.phone_yaw_rate_dps = *yaw_rate;
+            cmd.has_phone_rates = true;
+        }
+        return line.empty() && core.apply_command(cmd);
     }
-    if (std::strncmp(line, "TUNE,", 5) == 0) {
-        const char* cursor = line + 5;
+
+    if (line.starts_with("TUNE,")) {
+        line.remove_prefix(5);
         PidConfig cfg = core.config();
-        if (!parse_next_float(cursor, cfg.kp, false) || !parse_next_float(cursor, cfg.ki, false) ||
-            !parse_next_float(cursor, cfg.kd, true)) {
+        const auto kp = consume_float(line);
+        const auto ki = consume_float(line);
+        const auto kd = consume_float(line);
+        if (!kp || !ki || !kd) {
             return false;
         }
-        if (*cursor != '\0' && !parse_next_float(cursor, cfg.target_angle_deg, true)) {
-            return false;
+        cfg.kp = *kp;
+        cfg.ki = *ki;
+        cfg.kd = *kd;
+        if (!line.empty()) {
+            const auto target = consume_float(line);
+            if (!target) {
+                return false;
+            }
+            cfg.target_angle_deg = *target;
         }
-        if (*cursor != '\0' && !parse_next_float(cursor, cfg.min_power_visible, true)) {
-            return false;
+        if (!line.empty()) {
+            const auto min_pwm = consume_float(line);
+            if (!min_pwm) {
+                return false;
+            }
+            cfg.min_power_visible = *min_pwm;
         }
-        if (*cursor != '\0') {
-            return false;
-        }
-        return core.set_config(cfg);
+        return line.empty() && core.set_config(cfg);
     }
     return false;
 }
