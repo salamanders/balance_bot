@@ -17,18 +17,27 @@ Two-wheel self-balancing robot pairing a **Raspberry Pi Pico W (C++ 100 Hz refle
   * `AIN1 -> GP6`, `AIN2 -> GP7` (Left motor)
   * `BIN1 -> GP8`, `BIN2 -> GP9` (Right motor)
   * `EEP / nSLEEP -> GP10` (Hardware enable; pulled LOW on Deadman timeout or >50° crash)
+  * `FLT / nFAULT -> GP11` (Optional fault sense: catches dead 7.2V battery switch or motor short)
   * `VCC/VM -> 7.2V NiMH pack (+)` and common `GND` between battery, DRV8833, and Pico W.
 
 ---
 
-## Build & Test
+## Build, Flash & AI CLI Debugging
 
 ```bash
-make setup        # Install ARM GCC, Pico SDK 2.1.1, and verify Android SDK
-make check        # Run C++ unit tests, build Pico .uf2, run Android JUnit tests, build .apk
+make setup        # Install ARM GCC, Pico SDK 2.1.1, C++ linters, and verify Android SDK
+make check        # Run C++ ASan/UBSan/linters, build .uf2, run Android JUnit, build .apk
 ```
 
 * **Flash Pico W:** Hold `BOOTSEL` while plugging Pico W into USB, then copy `pico/build-uf2/balance_pico.uf2` onto `RPI-RP2`.
-* **Install Pixel 4 App:** `adb install -r android/app/build/outputs/apk/debug/app-debug.apk`
-* **Optional YOLOE-11s Model:** Drop `yoloe_11s_hazard_fp16.tflite` into `android/app/src/main/assets/` (runs throttled at 4 Hz on ARCore CPU frames).
-* **Living-Room Deadman Switch:** Open `http://<pixel4-wifi-ip>:8090` from a laptop/phone and **hold** the green button to arm (auto-disarms on release, after 1.5 s without heartbeat, or after the 10 s trial cap).
+* **Wireless ADB (so USB-C stays plugged into Pico W):** Pair once in Android *Developer Options → Wireless debugging*, or run `adb tcpip 5555 && adb connect <pixel4-ip>:5555`, then `adb install -r android/app/build/outputs/apk/debug/app-debug.apk`.
+* **Remote AI CLI (`tools/scooter_cli.py` on port `8090`):**
+  ```bash
+  python3 tools/scooter_cli.py --host <pixel4-ip> diag                 # Check wiring, dual-IMU sign & battery fault
+  python3 tools/scooter_cli.py --host <pixel4-ip> sim --enable 1       # Test without motors/IMU wired
+  python3 tools/scooter_cli.py --host <pixel4-ip> selftest             # 600ms L/R wheel twitch check
+  python3 tools/scooter_cli.py --host <pixel4-ip> tune --kp 14 --kd 1  # Live PID tune (zero reflash)
+  python3 tools/scooter_cli.py --host <pixel4-ip> map --inv-pitch 1    # Fix backwards IMU/motors in software
+  python3 tools/scooter_cli.py --host <pixel4-ip> trial --duration 3.0 --out flight.csv
+  ```
+* **Living-Room Deadman Switch:** Open `http://<pixel4-ip>:8090` from a laptop/phone and **hold** the green button to arm (auto-disarms on release, after 1.5 s without heartbeat, or after the 10 s trial cap).

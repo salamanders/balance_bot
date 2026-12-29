@@ -81,4 +81,43 @@ class ScooterCoreTest {
         // Obstacle on right -> steers left (negative turnRate)
         assertTrue(steered.turnRate < 0f)
     }
+
+    @Test
+    fun diagnosticsWarningsAndBlackboxSummary() {
+        val mapCmd = info.benjaminhill.balancescooter.protocol.PicoProtocol.formatMap(
+            info.benjaminhill.balancescooter.protocol.MapSettings(invertPitch = true, swapLeftRight = true),
+        )
+        assertEquals("MAP,1,0,0,0,1\n", mapCmd)
+
+        val diag = PicoProtocol.parseDiagnostics("DIAG,1,0x68,0.99,1,2,0,1,0,3,1,0,14.5,0.2")
+        assertNotNull(diag)
+        assertTrue(diag!!.imuOnline)
+        assertEquals("0x68", diag.whoAmIHex)
+        assertTrue(diag.drvFaultLatched)
+        assertTrue(diag.imuSignMismatch)
+        val warnings = diag.humanWarnings(usbConnected = true)
+        assertTrue(warnings.any { it.contains("DRV8833") })
+        assertTrue(warnings.any { it.contains("--inv-pitch 1") })
+        assertTrue(warnings.any { it.contains("Right motor") })
+
+        val bb = info.benjaminhill.balancescooter.safety.FlightBlackbox(capacity = 3)
+        for (i in 1..4) {
+            bb.record(
+                timestampMs = i * 20L,
+                armed = true,
+                telemetry = info.benjaminhill.balancescooter.protocol.PicoTelemetry(
+                    pitchDeg = i * 2f,
+                    leftPwm = if (i == 4) 100f else 20f,
+                    rightPwm = 20f,
+                ),
+                phonePitchDeg = i * 2.1f,
+            )
+        }
+        val summary = bb.summarize()
+        assertEquals(3, summary.totalSamples) // Ring buffer wrapped cleanly at capacity 3
+        assertEquals(8f, summary.maxAbsPitchDeg, 1e-3f)
+        assertTrue(summary.motorSaturationPct > 30f)
+        assertTrue(bb.toCsv().lines().size == 5) // Header + 3 rows + trailing empty after \n
+    }
 }
+

@@ -29,7 +29,11 @@ android-test:
 android-apk:
 	cd android && ./gradlew assembleDebug --no-daemon
 
-check: pico-lint pico-uf2 android-test android-apk
+cli-check:
+	python3 -m py_compile tools/scooter_cli.py
+	python3 tools/scooter_cli.py --help >/dev/null
+
+check: pico-lint pico-uf2 android-test android-apk cli-check
 
 clean:
 	rm -rf pico/build-host pico/build-uf2 android/app/build android/build

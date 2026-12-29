@@ -10,11 +10,9 @@ namespace {
 
 bool is_finite_sample(const ImuSample& s) {
     return s.valid && std::isfinite(s.accel_pitch_deg) && std::isfinite(s.gyro_pitch_rate_dps) &&
-           std::isfinite(s.gyro_yaw_rate_dps);
+           std::isfinite(s.gyro_yaw_rate_dps) && std::isfinite(s.accel_mag_g);
 }
 
-// Parse a single finite float followed by ',' or '\0'. Zero-allocation, locale-independent enough
-// for embedded C locale, and avoids sscanf's UB/overflow traps on malformed fuzz inputs.
 bool parse_next_float(const char*& cursor, float& out_val, bool allow_end) {
     if (cursor == nullptr || *cursor == '\0') {
         return false;
@@ -65,6 +63,12 @@ void BalanceCore::reset() {
     filter_initialized_ = false;
     pitch_deg_ = 0.0F;
     consecutive_imu_errors_ = 0;
+    dual_anchor_valid_ = false;
+    diag_.drv_fault_latched = false;
+    diag_.self_test_state = SelfTestState::kIdle;
+    self_test_tick_ = 0;
+    last_left_cmd_ = 0.0F;
+    last_right_cmd_ = 0.0F;
 }
 
 bool BalanceCore::is_valid_config(const PidConfig& cfg) {
@@ -89,15 +93,48 @@ bool BalanceCore::set_config(const PidConfig& cfg) {
     return true;
 }
 
+void BalanceCore::set_sim_mode(bool enabled) {
+    sim_mode_ = enabled;
+    diag_.sim_mode = enabled;
+    sim_theta_deg_ = 4.0F;
+    sim_omega_dps_ = 0.0F;
+    sim_yaw_dps_ = 0.0F;
+    reset();
+}
+
+bool BalanceCore::start_self_test() {
+    if (!last_cmd_.armed || latched_crash_) {
+        return false;
+    }
+    diag_.self_test_state = SelfTestState::kRunning;
+    diag_.left_motor_moved = false;
+    diag_.right_motor_moved = false;
+    diag_.left_test_yaw_dps = 0.0F;
+    diag_.right_test_yaw_dps = 0.0F;
+    diag_.left_test_pitch_dps = 0.0F;
+    diag_.right_test_pitch_dps = 0.0F;
+    diag_.drv_fault_latched = false;
+    self_test_tick_ = 0;
+    st_left_yaw_sum_ = 0.0F;
+    st_right_yaw_sum_ = 0.0F;
+    st_left_pitch_sum_ = 0.0F;
+    st_right_pitch_sum_ = 0.0F;
+    integral_term_ = 0.0F;
+    return true;
+}
+
 bool BalanceCore::apply_command(const HostCommand& cmd) {
     if (!std::isfinite(cmd.velocity) || !std::isfinite(cmd.turn_rate) ||
         (cmd.has_phone_imu && !std::isfinite(cmd.phone_pitch_deg))) {
         return false;
     }
-    // Clear crash latch only after host explicitly disarms first.
     if (!cmd.armed) {
         latched_crash_ = false;
+        diag_.drv_fault_latched = false;
         integral_term_ = 0.0F;
+        if (diag_.self_test_state == SelfTestState::kRunning) {
+            diag_.self_test_state = SelfTestState::kFailed;
+        }
     }
     last_cmd_ = cmd;
     last_cmd_.velocity = clamp(cmd.velocity, -1.0F, 1.0F);
@@ -110,23 +147,152 @@ void BalanceCore::emergency_stop() {
     last_cmd_.velocity = 0.0F;
     last_cmd_.turn_rate = 0.0F;
     integral_term_ = 0.0F;
+    last_left_cmd_ = 0.0F;
+    last_right_cmd_ = 0.0F;
+    if (diag_.self_test_state == SelfTestState::kRunning) {
+        diag_.self_test_state = SelfTestState::kFailed;
+    }
 }
 
-ReflexOutput BalanceCore::step(const ImuSample& imu, float dt_sec, uint64_t now_ms) {
+ImuSample BalanceCore::step_sim_pendulum(float dt_sec) {
+    constexpr float kGravityAccel = 120.0F;
+    constexpr float kMotorAuthority = 8.0F;
+    constexpr float kFrictionDamp = 0.6F;
+
+    const float avg_pwm = 0.5F * (last_left_cmd_ + last_right_cmd_);
+    const float diff_pwm = 0.5F * (last_left_cmd_ - last_right_cmd_);
+    const float theta_rad = sim_theta_deg_ * (3.14159265F / 180.0F);
+    const float alpha = (kGravityAccel * std::sin(theta_rad)) - (kMotorAuthority * avg_pwm) -
+                        (kFrictionDamp * sim_omega_dps_);
+
+    sim_omega_dps_ += alpha * dt_sec;
+    sim_theta_deg_ = clamp(sim_theta_deg_ + (sim_omega_dps_ * dt_sec), -65.0F, 65.0F);
+    sim_yaw_dps_ = (0.7F * sim_yaw_dps_) + (0.9F * diff_pwm);
+
+    ImuSample s{};
+    s.accel_pitch_deg = sim_theta_deg_;
+    s.gyro_pitch_rate_dps = sim_omega_dps_;
+    s.gyro_yaw_rate_dps = sim_yaw_dps_;
+    s.valid = true;
+    s.accel_mag_g = 1.0F;
+    return s;
+}
+
+void BalanceCore::update_dual_imu_check() {
+    if (!last_cmd_.has_phone_imu || !filter_initialized_) {
+        return;
+    }
+    if (!dual_anchor_valid_) {
+        anchor_pico_pitch_ = pitch_deg_;
+        anchor_phone_pitch_ = last_cmd_.phone_pitch_deg;
+        dual_anchor_valid_ = true;
+        return;
+    }
+    const float d_pico = pitch_deg_ - anchor_pico_pitch_;
+    const float d_phone = last_cmd_.phone_pitch_deg - anchor_phone_pitch_;
+
+    // Only judge once the operator rocks the chassis by >= 7 degrees
+    if (std::fabs(d_phone) >= 7.0F) {
+        if (std::fabs(d_pico) < 1.5F) {
+            diag_.imu_axis_mismatch = true;
+        } else {
+            diag_.imu_axis_mismatch = false;
+            diag_.imu_sign_mismatch = ((d_pico * d_phone) < 0.0F);
+        }
+        anchor_pico_pitch_ = pitch_deg_;
+        anchor_phone_pitch_ = last_cmd_.phone_pitch_deg;
+    }
+}
+
+void BalanceCore::apply_motor_mapping(float& left_pwm, float& right_pwm) const {
+    if (map_.swap_left_right_motors) {
+        const float tmp = left_pwm;
+        left_pwm = right_pwm;
+        right_pwm = tmp;
+    }
+    if (map_.invert_left_motor) {
+        left_pwm = -left_pwm;
+    }
+    if (map_.invert_right_motor) {
+        right_pwm = -right_pwm;
+    }
+}
+
+ReflexOutput BalanceCore::run_self_test_tick(const ImuSample& sample, bool drv_fault_active) {
+    ReflexOutput out{};
+    out.pitch_deg = pitch_deg_;
+    out.pitch_rate_dps = sample.gyro_pitch_rate_dps;
+    out.yaw_rate_dps = sample.gyro_yaw_rate_dps;
+    out.consecutive_imu_errors = consecutive_imu_errors_;
+
+    if (drv_fault_active) {
+        diag_.drv_fault_latched = true;
+        diag_.self_test_state = SelfTestState::kFailed;
+        return out;
+    }
+
+    float left = 0.0F;
+    float right = 0.0F;
+    const uint32_t p = kSelfTestTicksPerPhase;
+
+    if (self_test_tick_ < p) {
+        left = kSelfTestPwm;
+        st_left_yaw_sum_ += sample.gyro_yaw_rate_dps;
+        st_left_pitch_sum_ += sample.gyro_pitch_rate_dps;
+    } else if (self_test_tick_ < (2U * p)) {
+        // Settle pause between Left and Right pulses
+    } else if (self_test_tick_ < (3U * p)) {
+        right = kSelfTestPwm;
+        st_right_yaw_sum_ += sample.gyro_yaw_rate_dps;
+        st_right_pitch_sum_ += sample.gyro_pitch_rate_dps;
+    } else {
+        const auto denom = static_cast<float>(p);
+        diag_.left_test_yaw_dps = st_left_yaw_sum_ / denom;
+        diag_.right_test_yaw_dps = st_right_yaw_sum_ / denom;
+        diag_.left_test_pitch_dps = st_left_pitch_sum_ / denom;
+        diag_.right_test_pitch_dps = st_right_pitch_sum_ / denom;
+
+        constexpr float kMinMotionDps = 3.0F;
+        diag_.left_motor_moved = (std::fabs(diag_.left_test_yaw_dps) >= kMinMotionDps) ||
+                                 (std::fabs(diag_.left_test_pitch_dps) >= kMinMotionDps);
+        diag_.right_motor_moved = (std::fabs(diag_.right_test_yaw_dps) >= kMinMotionDps) ||
+                                  (std::fabs(diag_.right_test_pitch_dps) >= kMinMotionDps);
+        diag_.self_test_state = (diag_.left_motor_moved && diag_.right_motor_moved)
+                                    ? SelfTestState::kPassed
+                                    : SelfTestState::kFailed;
+    }
+
+    ++self_test_tick_;
+    apply_motor_mapping(left, right);
+    out.left_pwm = left;
+    out.right_pwm = right;
+    last_left_cmd_ = left;
+    last_right_cmd_ = right;
+    out.drivers_enabled = !sim_mode_;
+    return out;
+}
+
+ReflexOutput BalanceCore::step(const ImuSample& imu, float dt_sec, uint64_t now_ms,
+                               bool drv_fault_active) {
     ReflexOutput out{};
     if (!std::isfinite(dt_sec) || dt_sec <= 0.0F || dt_sec > 0.25F) {
         dt_sec = 0.01F;
     }
 
-    // Fault-tolerant IMU handling per AGENTS.md: survive transient motor EMI glitches
-    // (including corrupted NaN/Inf reads), disarm only if blind > kMaxConsecutiveImuErrors ticks.
-    ImuSample sample = imu;
-    if (is_finite_sample(imu)) {
+    const ImuSample raw_imu = sim_mode_ ? step_sim_pendulum(dt_sec) : imu;
+    ImuSample sample = raw_imu;
+    if (is_finite_sample(raw_imu)) {
         consecutive_imu_errors_ = 0;
-        cached_imu_ = imu;
+        if (map_.invert_pitch) {
+            sample.accel_pitch_deg = -sample.accel_pitch_deg;
+            sample.gyro_pitch_rate_dps = -sample.gyro_pitch_rate_dps;
+        }
+        cached_imu_ = sample;
+        diag_.gravity_ok = (sample.accel_mag_g >= 0.65F && sample.accel_mag_g <= 1.35F);
     } else {
         ++consecutive_imu_errors_;
         sample = cached_imu_;
+        diag_.gravity_ok = false;
     }
     out.consecutive_imu_errors = consecutive_imu_errors_;
 
@@ -144,12 +310,20 @@ ReflexOutput BalanceCore::step(const ImuSample& imu, float dt_sec, uint64_t now_
         integral_term_ = 0.0F;
         out.non_finite_fault = true;
         out.drivers_enabled = false;
+        last_left_cmd_ = 0.0F;
+        last_right_cmd_ = 0.0F;
         return out;
     }
+
+    update_dual_imu_check();
 
     out.pitch_deg = pitch_deg_;
     out.pitch_rate_dps = sample.gyro_pitch_rate_dps;
     out.yaw_rate_dps = sample.gyro_yaw_rate_dps;
+
+    if (drv_fault_active && !sim_mode_) {
+        diag_.drv_fault_latched = true;
+    }
 
     // 1. Deadman switch check (250 ms heartbeat budget from Pixel 4 over USB)
     const bool deadman_expired = !last_cmd_.armed || (now_ms < last_cmd_.timestamp_ms) ||
@@ -162,17 +336,27 @@ ReflexOutput BalanceCore::step(const ImuSample& imu, float dt_sec, uint64_t now_
     }
     out.crashed = latched_crash_;
 
-    if (deadman_expired || latched_crash_ || consecutive_imu_errors_ > kMaxConsecutiveImuErrors) {
+    if (deadman_expired || latched_crash_ || diag_.drv_fault_latched ||
+        consecutive_imu_errors_ > kMaxConsecutiveImuErrors) {
+        if (diag_.self_test_state == SelfTestState::kRunning) {
+            diag_.self_test_state = SelfTestState::kFailed;
+        }
         integral_term_ = 0.0F;
         out.drivers_enabled = false;
         out.left_pwm = 0.0F;
         out.right_pwm = 0.0F;
+        last_left_cmd_ = 0.0F;
+        last_right_cmd_ = 0.0F;
         return out;
+    }
+
+    // Optional 600 ms L/R wiring self-test (only executes while Deadman is actively held!)
+    if (diag_.self_test_state == SelfTestState::kRunning) {
+        return run_self_test_tick(sample, drv_fault_active);
     }
 
     // 3. PID + Gyro-rate derivative (avoids setpoint derivative kick)
     const float target_deg = cfg_.target_angle_deg + (last_cmd_.velocity * cfg_.max_tilt_deg);
-    // Positive pitch = leaning forward -> drive motors forward (+) to catch
     const float error = pitch_deg_ - target_deg;
 
     integral_term_ += cfg_.ki * error * dt_sec;
@@ -185,21 +369,25 @@ ReflexOutput BalanceCore::step(const ImuSample& imu, float dt_sec, uint64_t now_
     const float turn_offset =
         (last_cmd_.turn_rate * cfg_.turn_gain) - (sample.gyro_yaw_rate_dps * cfg_.yaw_damping);
 
-    const float left = apply_deadband(pid_out + turn_offset, cfg_.min_power_visible);
-    const float right = apply_deadband(pid_out - turn_offset, cfg_.min_power_visible);
+    float left = apply_deadband(pid_out + turn_offset, cfg_.min_power_visible);
+    float right = apply_deadband(pid_out - turn_offset, cfg_.min_power_visible);
+    apply_motor_mapping(left, right);
 
     if (!std::isfinite(left) || !std::isfinite(right)) {
         integral_term_ = 0.0F;
         out.non_finite_fault = true;
         out.drivers_enabled = false;
-        out.left_pwm = 0.0F;
-        out.right_pwm = 0.0F;
+        last_left_cmd_ = 0.0F;
+        last_right_cmd_ = 0.0F;
         return out;
     }
 
     out.left_pwm = clamp(left, -100.0F, 100.0F);
     out.right_pwm = clamp(right, -100.0F, 100.0F);
-    out.drivers_enabled = true;
+    last_left_cmd_ = out.left_pwm;
+    last_right_cmd_ = out.right_pwm;
+    // Never energize physical H-bridge pins while running in fake pendulum sim_mode!
+    out.drivers_enabled = !sim_mode_;
     return out;
 }
 
@@ -221,12 +409,15 @@ float BalanceCore::apply_deadband(float pwm, float min_visible) {
     return std::copysign(mag, pwm);
 }
 
-bool parse_usb_line(const char* line, uint64_t now_ms, BalanceCore& core, bool& out_is_ping) {
+bool parse_usb_line(const char* line, uint64_t now_ms, BalanceCore& core, bool& out_is_ping,
+                    bool* out_is_diag) {
     out_is_ping = false;
+    if (out_is_diag != nullptr) {
+        *out_is_diag = false;
+    }
     if (line == nullptr) {
         return false;
     }
-    // Bound input length before any scanning to protect against unterminated/oversized garbage
     const size_t len = strnlen(line, BalanceCore::kMaxUsbLineBytes);
     if (len == 0 || len == BalanceCore::kMaxUsbLineBytes) {
         return false;
@@ -238,6 +429,37 @@ bool parse_usb_line(const char* line, uint64_t now_ms, BalanceCore& core, bool& 
     }
     if (std::strcmp(line, "PING") == 0) {
         out_is_ping = true;
+        return true;
+    }
+    if (std::strcmp(line, "DIAG") == 0) {
+        if (out_is_diag != nullptr) {
+            *out_is_diag = true;
+        }
+        return true;
+    }
+    if (std::strcmp(line, "SELFTEST") == 0) {
+        return core.start_self_test();
+    }
+    if (std::strncmp(line, "SIM,", 4) == 0) {
+        const char* cursor = line + 4;
+        bool enable = false;
+        if (!parse_next_bit(cursor, enable, true) || *cursor != '\0') {
+            return false;
+        }
+        core.set_sim_mode(enable);
+        return true;
+    }
+    if (std::strncmp(line, "MAP,", 4) == 0) {
+        const char* cursor = line + 4;
+        HardwareMapping m{};
+        if (!parse_next_bit(cursor, m.invert_pitch, false) ||
+            !parse_next_bit(cursor, m.swap_xy_axes, false) ||
+            !parse_next_bit(cursor, m.invert_left_motor, false) ||
+            !parse_next_bit(cursor, m.invert_right_motor, false) ||
+            !parse_next_bit(cursor, m.swap_left_right_motors, true) || *cursor != '\0') {
+            return false;
+        }
+        core.set_mapping(m);
         return true;
     }
     if (std::strncmp(line, "CMD,", 4) == 0) {

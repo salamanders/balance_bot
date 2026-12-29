@@ -227,4 +227,16 @@ When appending new entries to this file, use the following Markdown template:
   - All checks (`pico-lint`, `ASan+UBSan` ctest, and `pico-uf2`) passed with zero warnings.
 * **Learning / Root Cause:** Replacing `sscanf` and running host sanitizers + a minimal inverted-pendulum sim verifies parser bounds, NaN resilience, and PID/gyro sign conventions instantaneously without risking physical crashes.
 * **Action / Rules Updated:** `make check` now runs `pico-lint` (which executes `ASan+UBSan` host tests, `clang-format`, `clang-tidy`, and `cppcheck`) before cross-compiling `balance_pico.uf2` and building the Android APK.
+---
 
+### 2026-12-28 - Code Audit Fixes, Wiring/Polarity Self-Test, I2C Recovery, Sim Mode & AI CLI API
+* **Hypothesis / Goal:** Eliminate hardware try-fail reflash loops by fixing 3 integration gaps found during code review and adding automated wiring diagnostics ("is it plugged in right?"), breadboard I2C recovery, hardware-free pendulum sim mode, and a port-8090 remote AI CLI debug/tuning API.
+* **Experiment / What We Tried:**
+  1. **Fixed 3 Android bugs:** Registered a `BroadcastReceiver` in `PicoUsbBridge.kt` so approving Android's USB dialog auto-connects and moved USB writes onto a synchronized `Dispatchers.IO` channel (off the UI thread); wired `ArCoreSessionHelper` + runtime camera permission toggle into `MainActivity.kt`; connected live `TUNE` and `MAP` commands end-to-end.
+  2. **Wiring & Polarity Self-Checks (`pico/`):** Added MPU-6050 `WHO_AM_I` (`0x75`) + `1g` gravity magnitude checks, DRV8833 `nFAULT` (`GP11`) sensing for dead 7.2 V battery / motor shorts, dual-IMU pitch delta comparison (Pico MPU-6050 vs Pixel 4 IMU) to detect inverted or 90°-rotated IMU mounting, live `MAP` axis/motor polarity remapping, and a Deadman-gated 600 ms `SELFTEST` (150 ms Left / 150 ms Right motor twitch verifying gyro motion).
+  3. **I2C Auto-Recovery & Sim Mode (`pico/`):** Added 9-clock `SCL` bus unblocking + `i2c0` re-init every 500 ms when an I2C jumper glitches, plus `SIM,1` internal inverted-pendulum mode (with hardware `nSLEEP` locked `LOW`) for pre-solder end-to-end testing.
+  4. **AI CLI Debug API & Blackbox (`android/` + `tools/scooter_cli.py`):** Added 2,000-row `FlightBlackbox` (`/flight.csv`), `/diag` JSON with plain-English wiring warnings, `/tune`, `/map`, `/sim`, and `/selftest` endpoints on `:8090`, plus stdlib-only `tools/scooter_cli.py`.
+* **Observations / Empirical Evidence:**
+  - All C++ checks (`ASan+UBSan` ctest including new dual-IMU, self-test, fault-latch, and sim tests, `clang-format`, `clang-tidy`, `cppcheck`), `balance_pico.uf2` (`113 KB`), Android JUnit tests (`ScooterCoreTest`), and `app-debug.apk` pass cleanly.
+* **Learning / Root Cause:** Having two IMUs (phone + MCU) provides an automatic physical reference to catch axis/sign mounting mistakes before motor arming, while exposing `TUNE` and `MAP` over HTTP removes C++ recompilation from the physical tuning loop.
+* **Action / Rules Updated:** Documented `FLT -> GP11`, Wireless ADB, and `tools/scooter_cli.py` workflows in `README.md` and `RESEARCH.md`.

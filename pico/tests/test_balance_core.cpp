@@ -201,6 +201,66 @@ void test_inverted_pendulum_sim_stabilizes() {
     assert(std::fabs(omega_dps) < 5.0F);
 }
 
+void test_wiring_diagnostics_selftest_and_sim() {
+    BalanceCore core{};
+    bool is_ping = false;
+    bool is_diag = false;
+
+    // 1. DIAG request flag
+    assert(balance::parse_usb_line("DIAG", 100, core, is_ping, &is_diag));
+    assert(is_diag && !is_ping);
+
+    // 2. Dual-IMU cross-check catches backwards MPU-6050 mounting (Pico +10 deg vs Pixel -10 deg)
+    assert(balance::parse_usb_line("CMD,0.0,0.0,0,0.0", 100, core, is_ping));
+    (void)core.step(ImuSample{0.0F, 0.0F, 0.0F, true, 1.0F}, 0.01F, 100);
+    assert(balance::parse_usb_line("CMD,0.0,0.0,0,-10.0", 110, core, is_ping));
+    (void)core.step(ImuSample{10.0F, 1000.0F, 0.0F, true, 1.0F}, 0.01F, 110);
+    assert(core.diagnostics().imu_sign_mismatch);
+
+    // Remapping invert_pitch via MAP fixes sign
+    assert(balance::parse_usb_line("MAP,1,0,0,0,0", 120, core, is_ping));
+    assert(core.mapping().invert_pitch);
+    assert(balance::parse_usb_line("MAP,0,0,0,0,0", 130, core, is_ping));
+
+    // 3. Built-in SIM mode balances internal pendulum while keeping physical drivers_enabled FALSE
+    assert(balance::parse_usb_line("TUNE,18.0,0.0,1.6,0.0,0.0", 200, core, is_ping));
+    assert(balance::parse_usb_line("SIM,1", 200, core, is_ping));
+    assert(core.sim_mode());
+
+    for (uint64_t tick = 0; tick < 400; ++tick) {
+        const uint64_t t = 210 + (tick * 10);
+        if ((tick % 5) == 0) {
+            assert(balance::parse_usb_line("CMD,0.0,0.0,1", t, core, is_ping));
+        }
+        const auto out = core.step(ImuSample{0.0F, 0.0F, 0.0F, false, 0.0F}, 0.01F, t);
+        assert(!out.drivers_enabled); // Hardware H-bridge must stay off in SIM mode!
+        assert(!out.crashed);
+    }
+    assert(std::fabs(core.diagnostics().sim_mode ? 0.0F : 1.0F) < 1e-5F);
+
+    // 4. 600 ms SELFTEST runs only when armed and verifies both L and R wheels move IMU in SIM mode
+    assert(balance::parse_usb_line("CMD,0.0,0.0,1", 5000, core, is_ping));
+    assert(balance::parse_usb_line("SELFTEST", 5000, core, is_ping));
+    assert(core.diagnostics().self_test_state == balance::SelfTestState::kRunning);
+
+    for (uint64_t tick = 0; tick < 55; ++tick) {
+        const uint64_t t = 5010 + (tick * 10);
+        assert(balance::parse_usb_line("CMD,0.0,0.0,1", t, core, is_ping));
+        (void)core.step(ImuSample{}, 0.01F, t);
+    }
+    assert(core.diagnostics().self_test_state == balance::SelfTestState::kPassed);
+    assert(core.diagnostics().left_motor_moved);
+    assert(core.diagnostics().right_motor_moved);
+
+    // 5. DRV8833 nFAULT (missing 7.2V battery or shorted motor) immediately disarms & latches
+    assert(balance::parse_usb_line("SIM,0", 6000, core, is_ping));
+    assert(balance::parse_usb_line("CMD,0.0,0.0,1", 6010, core, is_ping));
+    const auto fault_out =
+        core.step(ImuSample{3.0F, 0.0F, 0.0F, true, 1.0F}, 0.01F, 6010, /*drv_fault_active=*/true);
+    assert(!fault_out.drivers_enabled);
+    assert(core.diagnostics().drv_fault_latched);
+}
+
 } // namespace
 
 int main() {
@@ -208,6 +268,8 @@ int main() {
     test_nan_inf_and_validation_guards();
     test_usb_parser_fuzz();
     test_inverted_pendulum_sim_stabilizes();
-    std::printf("All BalanceCore tests (safety, NaN guards, 10k fuzz, 1k physics sim) passed.\n");
+    test_wiring_diagnostics_selftest_and_sim();
+    std::printf(
+        "All BalanceCore tests (safety, NaN, fuzz, sim, dual-IMU diag & self-test) passed.\n");
     return 0;
 }
