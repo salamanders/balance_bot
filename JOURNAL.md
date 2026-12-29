@@ -306,3 +306,19 @@ When appending new entries to this file, use the following Markdown template:
 * **Learning / Root Cause:** Pairing strict compiler flags (`allWarningsAsErrors`, `-Werror`), shared golden protocol vectors, and automated CI catches silent drift (API deprecations, NaN acceptance, `assert` removal, style/type issues) long before hardware trials.
 * **Action / Rules Updated:** Added `.github/workflows/ci.yml`, `protocol/wire_vectors.txt`, and `android/.editorconfig`; bumped `scripts/bootstrap_env.sh` to `pico-sdk 2.3.1`.
 ---
+
+### 2026-12-29 - Power-Wash Safety & CI Pass (STOP Race, Web Pointer Events, snprintf Guard, CLI HTTPError)
+* **Hypothesis / Goal:** Eliminate remaining high-impact runtime safety races, silent failures, and the failing Android GitHub Actions job without adding complexity.
+* **Experiment / What We Tried:**
+  1. **CI Android job (`.github/workflows/ci.yml`):** Removed `android-actions/setup-android@v3` (which failed requesting removed SDK package `tools`) and used preinstalled `$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager` directly.
+  2. **Web Deadman UI (`DeadmanHttpServer.kt`):** Replaced mouse/touch listeners with Pointer Events (`pointerdown`/`pointerup`/`pointercancel`/`pointerleave` + `setPointerCapture`), added `window` `blur`, `visibilitychange`, and `contextmenu` disarm/guard, and surfaced `fetch` failures (`DISCONNECTED`) while stopping the heartbeat timer.
+  3. **USB E-stop race & stale reconnect frames (`PicoUsbBridge.kt`):** Added atomic `stopPending` barrier and `drainTxChannel()` on both `sendEmergencyStop()` and `disconnect()` so queued `CMD,...,1` frames cannot overtake `STOP\n` or fire on reconnect.
+  4. **Telemetry buffer safety (`pico/src/balance_core.cpp`, `pico/tests/test_balance_core.cpp`):** Made `format_telemetry()` return `-1` when `std::snprintf` truncates (`static_cast<size_t>(n) >= buf.size()`), preventing stack over-read in `main.cpp`'s `std::fwrite`, and added a truncation unit test.
+  5. **CLI HTTP errors (`tools/scooter_cli.py`):** Caught `urllib.error.HTTPError` in `_request()` to print the server JSON error body and exit cleanly instead of dumping a traceback.
+* **Observations / Empirical Evidence:**
+  - Prior GitHub Actions run (`52570966836`) had `pico` and `cli` green; only `android` failed inside `setup-android@v3`.
+  - Earlier Dependabot PR history (`52570757603`) confirmed the alert was `pytest` `8.4.2` in `/archive/python` (removed with `uv.lock` in `74a5256`).
+  - All local checks passed: `make pico-test pico-lint pico-uf2`, `make cli-check`, and `./gradlew ktlintCheck testDebugUnitTest assembleDebug --no-daemon`.
+* **Learning / Root Cause:** Browser Deadman buttons built on `mouseup`/`touchend` silently stay armed across tab switches/screen locks, and `std::snprintf` returns the *untruncated* length—both are classic cyber-physical safety traps that compact guards eliminate.
+* **Action / Rules Updated:** Added truncation test in `test_balance_core.cpp` and switched CI to runner-native `sdkmanager`.
+---

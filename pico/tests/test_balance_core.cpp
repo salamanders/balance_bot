@@ -157,6 +157,8 @@ void test_shared_wire_vectors() {
                 actual.remove_suffix(1);
             }
             CHECK(actual == expected);
+            std::array<char, 8> tiny{};
+            CHECK(balance::format_telemetry(sample, tiny) == -1);
             ++checked;
         }
     }

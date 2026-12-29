@@ -474,12 +474,16 @@ int format_telemetry(const ReflexOutput& out, std::span<char> buf) noexcept {
     if (buf.empty()) {
         return -1;
     }
-    return std::snprintf(
-        buf.data(), buf.size(), "TEL,%.2f,%.2f,%.2f,%.1f,%.1f,%d,%d,%lu\n",
-        static_cast<double>(out.pitch_deg), static_cast<double>(out.pitch_rate_dps),
-        static_cast<double>(out.yaw_rate_dps), static_cast<double>(out.left_pwm),
-        static_cast<double>(out.right_pwm), out.drivers_enabled ? 1 : 0, out.crashed ? 1 : 0,
-        static_cast<unsigned long>(out.consecutive_imu_errors));
+    const int n =
+        std::snprintf(buf.data(), buf.size(), "TEL,%.2f,%.2f,%.2f,%.1f,%.1f,%d,%d,%lu\n",
+                      static_cast<double>(out.pitch_deg), static_cast<double>(out.pitch_rate_dps),
+                      static_cast<double>(out.yaw_rate_dps), static_cast<double>(out.left_pwm),
+                      static_cast<double>(out.right_pwm), out.drivers_enabled ? 1 : 0,
+                      out.crashed ? 1 : 0, static_cast<unsigned long>(out.consecutive_imu_errors));
+    if (n < 0 || static_cast<size_t>(n) >= buf.size()) {
+        return -1;
+    }
+    return n;
 }
 
 } // namespace balance

@@ -28,6 +28,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Low-latency (~1-2 ms) USB CDC serial link from Pixel 4 to Raspberry Pi Pico W.
@@ -45,6 +46,7 @@ class PicoUsbBridge(
     private var receiverRegistered = false
 
     private val txChannel = Channel<String>(capacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    private val stopPending = AtomicBoolean(false)
 
     val connected: StateFlow<Boolean>
         field = MutableStateFlow(false)
@@ -159,6 +161,7 @@ class PicoUsbBridge(
         phonePitchDeg: Degrees?,
         phoneRates: GyroRates? = null,
     ) {
+        if (stopPending.get()) return
         txChannel.trySend(
             PicoProtocol.formatCommand(
                 velocity = velocity,
@@ -190,8 +193,20 @@ class PicoUsbBridge(
     */
 
     fun sendEmergencyStop() {
+        stopPending.set(true)
+        drainTxChannel()
         scope.launch(Dispatchers.IO) {
-            writeSync("STOP\n")
+            try {
+                writeSync("STOP\n")
+            } finally {
+                stopPending.set(false)
+            }
+        }
+    }
+
+    private fun drainTxChannel() {
+        while (txChannel.tryReceive().isSuccess) {
+            // Discard stale queued CMD frames so STOP and reconnect start clean
         }
     }
 
@@ -221,7 +236,9 @@ class PicoUsbBridge(
             scope.launch(Dispatchers.IO) {
                 for (line in txChannel) {
                     if (!isActive || port !== activePort) break
-                    writeSync(line)
+                    if (!stopPending.get()) {
+                        writeSync(line)
+                    }
                 }
             }
 
@@ -267,6 +284,8 @@ class PicoUsbBridge(
     fun disconnect() {
         writerJob?.cancel()
         writerJob = null
+        drainTxChannel()
+        stopPending.set(false)
         ioManager?.let { mgr ->
             mgr.listener = null
             mgr.stop()

@@ -233,12 +233,19 @@ class DeadmanHttpServer(
             <script>
               let timer=null;
               const hold=document.getElementById('hold'), st=document.getElementById('st');
-              async function refreshStatus(){const r=await fetch('/status');st.textContent=JSON.stringify(await r.json(),null,2);}
-              async function beat(){const r=await fetch('/heartbeat',{method:'POST'});st.textContent=JSON.stringify(await r.json(),null,2);}
-              function start(e){e.preventDefault();if(!timer){beat();timer=setInterval(beat,300);}}
-              function stop(e){if(timer){clearInterval(timer);timer=null;fetch('/release',{method:'POST'});}}
-              ['mousedown','touchstart'].forEach(ev=>hold.addEventListener(ev,start));
-              ['mouseup','mouseleave','touchend','touchcancel'].forEach(ev=>hold.addEventListener(ev,stop));
+              async function postJson(url,opts){
+                try{const r=await fetch(url,opts);st.textContent=JSON.stringify(await r.json(),null,2);}
+                catch(e){stop();st.textContent='DISCONNECTED: '+e;}
+              }
+              const refreshStatus=()=>postJson('/status');
+              const beat=()=>postJson('/heartbeat',{method:'POST'});
+              function start(e){e.preventDefault();hold.setPointerCapture?.(e.pointerId);if(!timer){beat();timer=setInterval(beat,300);}}
+              function stop(){if(timer){clearInterval(timer);timer=null;fetch('/release',{method:'POST'}).catch(()=>{});}}
+              hold.addEventListener('pointerdown',start);
+              hold.addEventListener('contextmenu',e=>e.preventDefault());
+              ['pointerup','pointercancel','pointerleave'].forEach(ev=>hold.addEventListener(ev,stop));
+              window.addEventListener('blur',stop);
+              document.addEventListener('visibilitychange',()=>{if(document.hidden)stop();});
               setInterval(()=>{if(!timer)refreshStatus();},600); refreshStatus();
             </script></body></html>
             """.trimIndent()

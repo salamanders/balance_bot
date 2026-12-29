@@ -18,6 +18,7 @@ import argparse
 import json
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -30,8 +31,12 @@ def _request(base_url: str, method: str, path: str, params: dict[str, object] | 
         if clean:
             url = f"{url}?{urllib.parse.urlencode(clean)}"
     req = urllib.request.Request(url, method=method)
-    with urllib.request.urlopen(req, timeout=3.0) as resp:
-        return resp.read().decode("utf-8")
+    try:
+        with urllib.request.urlopen(req, timeout=3.0) as resp:
+            return resp.read().decode("utf-8")
+    except urllib.error.HTTPError as err:
+        body = err.read().decode("utf-8", errors="replace").strip()
+        raise SystemExit(f"HTTP {err.code} {err.reason}: {body}") from err
 
 
 def _print_json(raw: str) -> dict[str, object]:
