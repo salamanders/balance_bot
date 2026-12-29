@@ -212,3 +212,19 @@ When appending new entries to this file, use the following Markdown template:
   - 6x NiMH rechargeable AAs (7.2 V nominal, 8.4 V full) keep motor supply safely below DRV8833's 10.8 V limit while resisting sag under catch pulses better than alkalines.
 * **Learning / Root Cause:** High-level vision/SLAM (ARCore + YOLOE) and hard-real-time inverted-pendulum stabilization have incompatible latency distributions on a mobile OS; isolating the 100 Hz loop on a microcontroller linked over 1 ms USB CDC serial gives both deterministic stability and smartphone perception.
 * **Action / Rules Updated:** Preserved all `AGENTS.md` safety invariants (port-8090 Deadman switch, time-bounded trials, conservative PID defaults, and hardware `nSLEEP` motor disarm on disconnect/crash).
+---
+
+### 2026-12-28 - Pico W C++ Hardening: Sanitizers, Static Analysis, Watchdog, Fuzz & Physics Sim
+* **Hypothesis / Goal:** Catch memory, bounds, conversion, NaN/Inf, parser, and control-sign defects on the host before flashing the Pico W to cut hardware iteration cycles.
+* **Experiment / What We Tried:**
+  1. Enabled strict compiler flags (`-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wfloat-equal -Wdouble-promotion -Wcast-align -Wnon-virtual-dtor -Werror -fno-exceptions -fno-rtti`) scoped to project sources in `pico/CMakeLists.txt`.
+  2. Enabled `ASan + UBSan` on host tests, plus `clang-format --dry-run --Werror`, `clang-tidy` (`WarningsAsErrors: '*'`), and `cppcheck --error-exitcode=1` under `make pico-lint` (wired into `make check` and `scripts/bootstrap_env.sh`).
+  3. Replaced `sscanf` in `parse_usb_line()` with a bounded, zero-alloc `strtof` parser rejecting NaN/Inf, oversized lines, and trailing garbage; added `std::isfinite()` guards across IMU reads, `dt_sec`, `PidConfig`, `HostCommand`, and PWM outputs; added `static_assert` invariants and RP2040 hardware watchdog (`watchdog_enable(500, true)`).
+  4. Extended `pico/tests/test_balance_core.cpp` with NaN/Inf tests, a 10,000-case deterministic USB parser fuzz test, and a 1,000-tick inverted-pendulum physics simulation test.
+* **Observations / Empirical Evidence:**
+  - `clang-tidy` immediately caught 6 `bugprone-misplaced-widening-cast` issues in test timestamps; `cppcheck` caught 3 `assertWithSideEffect` bugs where mutating calls lived inside `assert()`.
+  - `-fno-exceptions -fno-rtti` shrunk `balance_pico.uf2` from `132 KB` to `106 KB`.
+  - All checks (`pico-lint`, `ASan+UBSan` ctest, and `pico-uf2`) passed with zero warnings.
+* **Learning / Root Cause:** Replacing `sscanf` and running host sanitizers + a minimal inverted-pendulum sim verifies parser bounds, NaN resilience, and PID/gyro sign conventions instantaneously without risking physical crashes.
+* **Action / Rules Updated:** `make check` now runs `pico-lint` (which executes `ASan+UBSan` host tests, `clang-format`, `clang-tidy`, and `cppcheck`) before cross-compiling `balance_pico.uf2` and building the Android APK.
+

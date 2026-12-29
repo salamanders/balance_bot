@@ -1,51 +1,127 @@
 #include "balance_core.hpp"
 
 #include <cmath>
-#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace balance {
 
-BalanceCore::BalanceCore(const PidConfig& cfg) : cfg_(cfg) {}
+namespace {
+
+bool is_finite_sample(const ImuSample& s) {
+    return s.valid && std::isfinite(s.accel_pitch_deg) && std::isfinite(s.gyro_pitch_rate_dps) &&
+           std::isfinite(s.gyro_yaw_rate_dps);
+}
+
+// Parse a single finite float followed by ',' or '\0'. Zero-allocation, locale-independent enough
+// for embedded C locale, and avoids sscanf's UB/overflow traps on malformed fuzz inputs.
+bool parse_next_float(const char*& cursor, float& out_val, bool allow_end) {
+    if (cursor == nullptr || *cursor == '\0') {
+        return false;
+    }
+    char* end = nullptr;
+    const float val = std::strtof(cursor, &end);
+    if (end == cursor || !std::isfinite(val)) {
+        return false;
+    }
+    if (*end == ',') {
+        cursor = end + 1;
+        out_val = val;
+        return true;
+    }
+    if (*end == '\0' && allow_end) {
+        cursor = end;
+        out_val = val;
+        return true;
+    }
+    return false;
+}
+
+bool parse_next_bit(const char*& cursor, bool& out_bit, bool allow_end) {
+    if (cursor == nullptr || (*cursor != '0' && *cursor != '1')) {
+        return false;
+    }
+    const bool bit = (*cursor == '1');
+    ++cursor;
+    if (*cursor == ',') {
+        ++cursor;
+        out_bit = bit;
+        return true;
+    }
+    if (*cursor == '\0' && allow_end) {
+        out_bit = bit;
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+
+BalanceCore::BalanceCore(const PidConfig& cfg) : cfg_(is_valid_config(cfg) ? cfg : PidConfig{}) {}
 
 void BalanceCore::reset() {
-    integral_term_ = 0.0f;
+    integral_term_ = 0.0F;
     latched_crash_ = false;
+    filter_initialized_ = false;
+    pitch_deg_ = 0.0F;
+    consecutive_imu_errors_ = 0;
 }
 
-void BalanceCore::set_config(const PidConfig& cfg) {
+bool BalanceCore::is_valid_config(const PidConfig& cfg) {
+    return std::isfinite(cfg.kp) && std::isfinite(cfg.ki) && std::isfinite(cfg.kd) &&
+           std::isfinite(cfg.target_angle_deg) && std::isfinite(cfg.integral_limit) &&
+           std::isfinite(cfg.min_power_visible) && std::isfinite(cfg.max_tilt_deg) &&
+           std::isfinite(cfg.turn_gain) && std::isfinite(cfg.yaw_damping) &&
+           std::isfinite(cfg.crash_angle_deg) && std::isfinite(cfg.complementary_alpha) &&
+           cfg.kp >= 0.0F && cfg.ki >= 0.0F && cfg.kd >= 0.0F && cfg.integral_limit >= 0.0F &&
+           cfg.min_power_visible >= 0.0F && cfg.min_power_visible <= 95.0F &&
+           cfg.max_tilt_deg >= 0.0F && cfg.max_tilt_deg <= 30.0F && cfg.crash_angle_deg > 10.0F &&
+           cfg.crash_angle_deg <= 80.0F && cfg.complementary_alpha >= 0.0F &&
+           cfg.complementary_alpha <= 1.0F;
+}
+
+bool BalanceCore::set_config(const PidConfig& cfg) {
+    if (!is_valid_config(cfg)) {
+        return false;
+    }
     cfg_ = cfg;
     integral_term_ = clamp(integral_term_, -cfg_.integral_limit, cfg_.integral_limit);
+    return true;
 }
 
-void BalanceCore::apply_command(const HostCommand& cmd) {
+bool BalanceCore::apply_command(const HostCommand& cmd) {
+    if (!std::isfinite(cmd.velocity) || !std::isfinite(cmd.turn_rate) ||
+        (cmd.has_phone_imu && !std::isfinite(cmd.phone_pitch_deg))) {
+        return false;
+    }
     // Clear crash latch only after host explicitly disarms first.
     if (!cmd.armed) {
         latched_crash_ = false;
-        integral_term_ = 0.0f;
+        integral_term_ = 0.0F;
     }
     last_cmd_ = cmd;
-    last_cmd_.velocity = clamp(cmd.velocity, -1.0f, 1.0f);
-    last_cmd_.turn_rate = clamp(cmd.turn_rate, -1.0f, 1.0f);
+    last_cmd_.velocity = clamp(cmd.velocity, -1.0F, 1.0F);
+    last_cmd_.turn_rate = clamp(cmd.turn_rate, -1.0F, 1.0F);
+    return true;
 }
 
 void BalanceCore::emergency_stop() {
     last_cmd_.armed = false;
-    last_cmd_.velocity = 0.0f;
-    last_cmd_.turn_rate = 0.0f;
-    integral_term_ = 0.0f;
+    last_cmd_.velocity = 0.0F;
+    last_cmd_.turn_rate = 0.0F;
+    integral_term_ = 0.0F;
 }
 
 ReflexOutput BalanceCore::step(const ImuSample& imu, float dt_sec, uint64_t now_ms) {
     ReflexOutput out{};
-    if (dt_sec <= 0.0f || dt_sec > 0.25f) {
-        dt_sec = 0.01f;
+    if (!std::isfinite(dt_sec) || dt_sec <= 0.0F || dt_sec > 0.25F) {
+        dt_sec = 0.01F;
     }
 
-    // Fault-tolerant IMU handling per AGENTS.md: survive transient motor EMI glitches,
-    // disarm only if blind for > kMaxConsecutiveImuErrors ticks.
+    // Fault-tolerant IMU handling per AGENTS.md: survive transient motor EMI glitches
+    // (including corrupted NaN/Inf reads), disarm only if blind > kMaxConsecutiveImuErrors ticks.
     ImuSample sample = imu;
-    if (imu.valid) {
+    if (is_finite_sample(imu)) {
         consecutive_imu_errors_ = 0;
         cached_imu_ = imu;
     } else {
@@ -58,9 +134,17 @@ ReflexOutput BalanceCore::step(const ImuSample& imu, float dt_sec, uint64_t now_
         pitch_deg_ = sample.accel_pitch_deg;
         filter_initialized_ = true;
     } else {
-        const float gyro_pred = pitch_deg_ + sample.gyro_pitch_rate_dps * dt_sec;
-        pitch_deg_ = cfg_.complementary_alpha * gyro_pred +
-                     (1.0f - cfg_.complementary_alpha) * sample.accel_pitch_deg;
+        const float gyro_pred = pitch_deg_ + (sample.gyro_pitch_rate_dps * dt_sec);
+        pitch_deg_ = (cfg_.complementary_alpha * gyro_pred) +
+                     ((1.0F - cfg_.complementary_alpha) * sample.accel_pitch_deg);
+    }
+
+    if (!std::isfinite(pitch_deg_)) {
+        pitch_deg_ = 0.0F;
+        integral_term_ = 0.0F;
+        out.non_finite_fault = true;
+        out.drivers_enabled = false;
+        return out;
     }
 
     out.pitch_deg = pitch_deg_;
@@ -68,10 +152,8 @@ ReflexOutput BalanceCore::step(const ImuSample& imu, float dt_sec, uint64_t now_
     out.yaw_rate_dps = sample.gyro_yaw_rate_dps;
 
     // 1. Deadman switch check (250 ms heartbeat budget from Pixel 4 over USB)
-    const bool deadman_expired =
-        !last_cmd_.armed ||
-        (now_ms < last_cmd_.timestamp_ms) ||
-        ((now_ms - last_cmd_.timestamp_ms) > kDeadmanTimeoutMs);
+    const bool deadman_expired = !last_cmd_.armed || (now_ms < last_cmd_.timestamp_ms) ||
+                                 ((now_ms - last_cmd_.timestamp_ms) > kDeadmanTimeoutMs);
     out.deadman_expired = deadman_expired;
 
     // 2. Crash angle & prolonged IMU blindness safety cutoffs
@@ -80,18 +162,16 @@ ReflexOutput BalanceCore::step(const ImuSample& imu, float dt_sec, uint64_t now_
     }
     out.crashed = latched_crash_;
 
-    if (deadman_expired || latched_crash_ ||
-        consecutive_imu_errors_ > kMaxConsecutiveImuErrors) {
-        integral_term_ = 0.0f;
+    if (deadman_expired || latched_crash_ || consecutive_imu_errors_ > kMaxConsecutiveImuErrors) {
+        integral_term_ = 0.0F;
         out.drivers_enabled = false;
-        out.left_pwm = 0.0f;
-        out.right_pwm = 0.0f;
+        out.left_pwm = 0.0F;
+        out.right_pwm = 0.0F;
         return out;
     }
 
     // 3. PID + Gyro-rate derivative (avoids setpoint derivative kick)
-    const float target_deg =
-        cfg_.target_angle_deg + (last_cmd_.velocity * cfg_.max_tilt_deg);
+    const float target_deg = cfg_.target_angle_deg + (last_cmd_.velocity * cfg_.max_tilt_deg);
     // Positive pitch = leaning forward -> drive motors forward (+) to catch
     const float error = pitch_deg_ - target_deg;
 
@@ -103,88 +183,113 @@ ReflexOutput BalanceCore::step(const ImuSample& imu, float dt_sec, uint64_t now_
 
     // 4. Differential steering + yaw damping
     const float turn_offset =
-        (last_cmd_.turn_rate * cfg_.turn_gain) -
-        (sample.gyro_yaw_rate_dps * cfg_.yaw_damping);
+        (last_cmd_.turn_rate * cfg_.turn_gain) - (sample.gyro_yaw_rate_dps * cfg_.yaw_damping);
 
-    float left = apply_deadband(pid_out + turn_offset, cfg_.min_power_visible);
-    float right = apply_deadband(pid_out - turn_offset, cfg_.min_power_visible);
+    const float left = apply_deadband(pid_out + turn_offset, cfg_.min_power_visible);
+    const float right = apply_deadband(pid_out - turn_offset, cfg_.min_power_visible);
 
-    out.left_pwm = clamp(left, -100.0f, 100.0f);
-    out.right_pwm = clamp(right, -100.0f, 100.0f);
+    if (!std::isfinite(left) || !std::isfinite(right)) {
+        integral_term_ = 0.0F;
+        out.non_finite_fault = true;
+        out.drivers_enabled = false;
+        out.left_pwm = 0.0F;
+        out.right_pwm = 0.0F;
+        return out;
+    }
+
+    out.left_pwm = clamp(left, -100.0F, 100.0F);
+    out.right_pwm = clamp(right, -100.0F, 100.0F);
     out.drivers_enabled = true;
     return out;
 }
 
 float BalanceCore::clamp(float v, float lo, float hi) {
-    if (v < lo) return lo;
-    if (v > hi) return hi;
+    if (v < lo) {
+        return lo;
+    }
+    if (v > hi) {
+        return hi;
+    }
     return v;
 }
 
 float BalanceCore::apply_deadband(float pwm, float min_visible) {
-    if (min_visible <= 0.0f || std::fabs(pwm) < 0.05f) {
+    if (min_visible <= 0.0F || std::fabs(pwm) < 0.05F) {
         return pwm;
     }
-    const float mag = min_visible + std::fabs(pwm) * (1.0f - (min_visible / 100.0f));
+    const float mag = min_visible + (std::fabs(pwm) * (1.0F - (min_visible / 100.0F)));
     return std::copysign(mag, pwm);
 }
 
-bool parse_usb_line(
-    const char* line,
-    uint64_t now_ms,
-    BalanceCore& core,
-    bool& out_is_ping
-) {
+bool parse_usb_line(const char* line, uint64_t now_ms, BalanceCore& core, bool& out_is_ping) {
     out_is_ping = false;
-    if (line == nullptr) return false;
+    if (line == nullptr) {
+        return false;
+    }
+    // Bound input length before any scanning to protect against unterminated/oversized garbage
+    const size_t len = strnlen(line, BalanceCore::kMaxUsbLineBytes);
+    if (len == 0 || len == BalanceCore::kMaxUsbLineBytes) {
+        return false;
+    }
 
-    if (std::strncmp(line, "STOP", 4) == 0) {
+    if (std::strcmp(line, "STOP") == 0) {
         core.emergency_stop();
         return true;
     }
-    if (std::strncmp(line, "PING", 4) == 0) {
+    if (std::strcmp(line, "PING") == 0) {
         out_is_ping = true;
         return true;
     }
     if (std::strncmp(line, "CMD,", 4) == 0) {
-        float vel = 0.0f;
-        float turn = 0.0f;
-        int armed = 0;
-        float phone_pitch = 0.0f;
-        const int n = std::sscanf(line + 4, "%f,%f,%d,%f", &vel, &turn, &armed, &phone_pitch);
-        if (n >= 3) {
-            HostCommand cmd{};
-            cmd.velocity = vel;
-            cmd.turn_rate = turn;
-            cmd.armed = (armed != 0);
-            cmd.phone_pitch_deg = (n >= 4) ? phone_pitch : 0.0f;
-            cmd.has_phone_imu = (n >= 4);
-            cmd.timestamp_ms = now_ms;
-            core.apply_command(cmd);
-            return true;
+        const char* cursor = line + 4;
+        float vel = 0.0F;
+        float turn = 0.0F;
+        bool armed = false;
+        float phone_pitch = 0.0F;
+        bool has_phone_imu = false;
+
+        if (!parse_next_float(cursor, vel, false) || !parse_next_float(cursor, turn, false) ||
+            !parse_next_bit(cursor, armed, true)) {
+            return false;
         }
-        return false;
+        if (*cursor != '\0') {
+            if (!parse_next_float(cursor, phone_pitch, true)) {
+                return false;
+            }
+            has_phone_imu = true;
+        }
+        if (*cursor != '\0') {
+            return false;
+        }
+
+        HostCommand cmd{};
+        cmd.velocity = vel;
+        cmd.turn_rate = turn;
+        cmd.armed = armed;
+        cmd.phone_pitch_deg = phone_pitch;
+        cmd.has_phone_imu = has_phone_imu;
+        cmd.timestamp_ms = now_ms;
+        return core.apply_command(cmd);
     }
     if (std::strncmp(line, "TUNE,", 5) == 0) {
+        const char* cursor = line + 5;
         PidConfig cfg = core.config();
-        float kp = cfg.kp;
-        float ki = cfg.ki;
-        float kd = cfg.kd;
-        float target = cfg.target_angle_deg;
-        float min_pwm = cfg.min_power_visible;
-        const int n = std::sscanf(line + 5, "%f,%f,%f,%f,%f", &kp, &ki, &kd, &target, &min_pwm);
-        if (n >= 3) {
-            cfg.kp = kp;
-            cfg.ki = ki;
-            cfg.kd = kd;
-            if (n >= 4) cfg.target_angle_deg = target;
-            if (n >= 5) cfg.min_power_visible = min_pwm;
-            core.set_config(cfg);
-            return true;
+        if (!parse_next_float(cursor, cfg.kp, false) || !parse_next_float(cursor, cfg.ki, false) ||
+            !parse_next_float(cursor, cfg.kd, true)) {
+            return false;
         }
-        return false;
+        if (*cursor != '\0' && !parse_next_float(cursor, cfg.target_angle_deg, true)) {
+            return false;
+        }
+        if (*cursor != '\0' && !parse_next_float(cursor, cfg.min_power_visible, true)) {
+            return false;
+        }
+        if (*cursor != '\0') {
+            return false;
+        }
+        return core.set_config(cfg);
     }
     return false;
 }
 
-}  // namespace balance
+} // namespace balance

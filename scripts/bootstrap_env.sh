@@ -3,11 +3,14 @@ set -euo pipefail
 
 # Idempotent, non-interactive environment setup for balance_bot (Pico W C++ + Pixel 4 Android)
 
-if ! command -v arm-none-eabi-gcc >/dev/null 2>&1 || ! command -v ninja >/dev/null 2>&1; then
+if ! command -v arm-none-eabi-gcc >/dev/null 2>&1 || ! command -v ninja >/dev/null 2>&1 || \
+   ! command -v clang-tidy >/dev/null 2>&1 || ! command -v clang-format >/dev/null 2>&1 || \
+   ! command -v cppcheck >/dev/null 2>&1; then
   sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
   sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
     cmake ninja-build gcc-arm-none-eabi libnewlib-arm-none-eabi \
-    libstdc++-arm-none-eabi-newlib build-essential pkg-config python3
+    libstdc++-arm-none-eabi-newlib build-essential pkg-config python3 \
+    clang-tidy clang-format cppcheck
 fi
 
 PICO_DIR="${PICO_SDK_PATH:-$HOME/.local/share/pico-sdk}"
