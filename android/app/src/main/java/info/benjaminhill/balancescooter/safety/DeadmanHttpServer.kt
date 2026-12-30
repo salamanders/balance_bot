@@ -242,15 +242,16 @@ class DeadmanHttpServer(
               const refreshStatus=()=>postJson('/status');
               function beat(){
                 if(!holding||beatFlight)return;
-                beatAc=new AbortController();
-                beatFlight=postJson('/heartbeat',{method:'POST',signal:beatAc.signal}).then(d=>{if(holding&&d&&!d.armed)stop();}).finally(()=>{beatFlight=null;beatAc=null;});
+                const ac=new AbortController();beatAc=ac;
+                const p=postJson('/heartbeat',{method:'POST',signal:ac.signal}).then(d=>{if(holding&&d&&!d.armed)stop();}).finally(()=>{if(beatFlight===p){beatFlight=null;beatAc=null;}});
+                beatFlight=p;
               }
               function start(e){e.preventDefault();hold.setPointerCapture?.(e.pointerId);if(!holding){holding=true;beat();timer=setInterval(beat,300);}}
               function stop(){
                 if(!holding&&!timer)return;
                 holding=false;if(timer){clearInterval(timer);timer=null;}
-                const pending=beatFlight;beatAc?.abort();
-                Promise.resolve(pending).finally(()=>fetch('/release',{method:'POST'}).then(r=>r.json()).then(d=>{if(!holding)st.textContent=JSON.stringify(d,null,2);}).catch(()=>{}));
+                const pending=beatFlight;beatFlight=null;beatAc?.abort();beatAc=null;
+                Promise.resolve(pending).finally(()=>{if(!holding)fetch('/release',{method:'POST'}).then(r=>r.json()).then(d=>{if(!holding)st.textContent=JSON.stringify(d,null,2);}).catch(()=>{});});
               }
               hold.addEventListener('pointerdown',start);
               hold.addEventListener('contextmenu',e=>e.preventDefault());

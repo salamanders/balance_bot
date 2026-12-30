@@ -22,7 +22,6 @@ import info.benjaminhill.balancescooter.protocol.TuneSettings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -53,9 +52,11 @@ class PicoUsbBridge(
     private var ioManager: SerialInputOutputManager? = null
     private var writerJob: Job? = null
     private var receiverRegistered = false
-    private var permissionRequestPending = false
 
-    private val txChannel = Channel<QueuedTx>(capacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    @Volatile private var permissionRequestPending = false
+
+    // Conflated 1-slot buffer: always sends the freshest 100 Hz IMU sample instead of queueing stale tilt
+    private val txChannel = Channel<QueuedTx>(Channel.CONFLATED)
     private val stopPending = AtomicBoolean(false)
     private val stopEpoch = AtomicLong(0L)
 
@@ -245,9 +246,7 @@ class PicoUsbBridge(
     }
 
     private fun drainTxChannel() {
-        while (txChannel.tryReceive().isSuccess) {
-            // Discard stale queued CMD frames so STOP and reconnect start clean
-        }
+        txChannel.tryReceive()
     }
 
     private fun enqueueControlLine(line: String) {
@@ -366,8 +365,8 @@ class PicoUsbBridge(
     }
 
     override fun close() {
+        disconnect()
         synchronized(lifecycleLock) {
-            disconnect()
             if (receiverRegistered) {
                 try {
                     context.unregisterReceiver(usbReceiver)

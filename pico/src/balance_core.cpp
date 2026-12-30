@@ -38,9 +38,6 @@ namespace {
             return std::nullopt;
         }
     }
-    if (begin == end) {
-        return std::nullopt;
-    }
     float val = 0.0F;
     const auto [ptr, ec] = std::from_chars(begin, end, val);
     if (ec != std::errc{} || ptr != end || !std::isfinite(val)) {
