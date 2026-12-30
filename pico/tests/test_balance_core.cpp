@@ -34,17 +34,32 @@ void check_failed(const char* expr, int line) {
 constexpr auto kTick = std::chrono::duration<float>{0.01F};
 
 void test_mvp_safety_deadman_and_phone_imu() {
-    // 1. Disarmed on boot
+    // 1. Disarmed on boot — and 3-field CMD without prior IMU never blind-actuates on tick 1
     BalanceCore core{};
     auto out = core.step(kTick, 100ms);
     CHECK(!out.drivers_enabled);
     CHECK(std::fabs(out.left_pwm) < 1e-5F && std::fabs(out.right_pwm) < 1e-5F);
 
+    CHECK(balance::parse_usb_line("CMD,0.0,0.0,1", 105ms, core) == ParseResult::kOk);
+    out = core.step(kTick, 105ms);
+    CHECK(!out.drivers_enabled);
+    CHECK(std::fabs(out.left_pwm) < 1e-5F && std::fabs(out.right_pwm) < 1e-5F);
+
     // 2. Arm via USB CMD with Pixel 4 tilt (+5 deg) + gyro (+10 dps) -> drives forward
-    CHECK(balance::parse_usb_line("CMD,0.0,0.0,1,5.0,10.0,0.0", 100ms, core) == ParseResult::kOk);
+    CHECK(balance::parse_usb_line("CMD,0.0,0.0,1,5.0,10.0,0.0", 110ms, core) == ParseResult::kOk);
     out = core.step(kTick, 110ms);
     CHECK(out.drivers_enabled);
     CHECK(out.left_pwm > 18.0F && out.right_pwm > 18.0F);
+
+    // 2b. Resting wire-quantization dither (+/-0.02 deg at Kp=10 -> |pid|=0.2 < 0.5) stays at 0%
+    // PWM
+    CHECK(balance::parse_usb_line("CMD,0.0,0.0,1,0.02,0.0,0.0", 120ms, core) == ParseResult::kOk);
+    out = core.step(kTick, 120ms);
+    CHECK(out.drivers_enabled);
+    CHECK(std::fabs(out.left_pwm) < 1e-5F && std::fabs(out.right_pwm) < 1e-5F);
+    CHECK(balance::parse_usb_line("CMD,0.0,0.0,1,-0.02,0.0,0.0", 130ms, core) == ParseResult::kOk);
+    out = core.step(kTick, 130ms);
+    CHECK(std::fabs(out.left_pwm) < 1e-5F && std::fabs(out.right_pwm) < 1e-5F);
 
     // 3. Deadman switch disarms automatically if Pixel 4 stops heartbeating (> 250 ms)
     out = core.step(kTick, 400ms);
@@ -52,22 +67,29 @@ void test_mvp_safety_deadman_and_phone_imu() {
     CHECK(!out.drivers_enabled);
     CHECK(std::fabs(out.left_pwm) < 1e-5F && std::fabs(out.right_pwm) < 1e-5F);
 
-    // 4. Crash cutoff latches > 50 deg until explicitly disarmed
+    // 4. Crash cutoff latches > 50 deg and stays latched even if disarmed while still lying at 45
+    // deg
     CHECK(balance::parse_usb_line("CMD,0.0,0.0,1,60.0,150.0,0.0", 500ms, core) == ParseResult::kOk);
     out = core.step(kTick, 500ms);
     CHECK(out.crashed);
     CHECK(!out.drivers_enabled);
 
-    // Still latched even when stood back upright while still armed
-    CHECK(balance::parse_usb_line("CMD,0.0,0.0,1,0.0,0.0,0.0", 520ms, core) == ParseResult::kOk);
+    // Disarming while still fallen (45 deg > 25 deg bumper limit) keeps crashed == true
+    CHECK(balance::parse_usb_line("CMD,0.0,0.0,0,45.0,0.0,0.0", 510ms, core) == ParseResult::kOk);
+    out = core.step(kTick, 510ms);
+    CHECK(out.crashed);
+    CHECK(!out.drivers_enabled);
+
+    // Re-arming at 45 deg remains blocked by crash latch
+    CHECK(balance::parse_usb_line("CMD,0.0,0.0,1,45.0,0.0,0.0", 520ms, core) == ParseResult::kOk);
     out = core.step(kTick, 520ms);
     CHECK(out.crashed);
     CHECK(!out.drivers_enabled);
 
-    // Disarm clears latch once upright
-    CHECK(balance::parse_usb_line("CMD,0.0,0.0,0,0.0,0.0,0.0", 530ms, core) == ParseResult::kOk);
+    // Disarm clears latch once stood onto ~20 deg bumpers or upright (<= 25 deg)
+    CHECK(balance::parse_usb_line("CMD,0.0,0.0,0,18.0,0.0,0.0", 530ms, core) == ParseResult::kOk);
     CHECK(balance::parse_usb_line("CMD,0.0,0.0,1,2.0,0.0,0.0", 540ms, core) == ParseResult::kOk);
-    out = core.step(kTick, 545ms);
+    out = core.step(kTick, 540ms);
     CHECK(!out.crashed);
     CHECK(out.drivers_enabled);
 
@@ -87,12 +109,18 @@ void test_mvp_nan_inf_and_tune_validation() {
 
     CHECK(balance::parse_usb_line("", 100ms, core) == ParseResult::kEmptyOrTooLong);
     CHECK(balance::parse_usb_line("CMD,nan,0.0,1,0.0", 100ms, core) == ParseResult::kBadFormat);
+    CHECK(balance::parse_usb_line("CMD,+-1.0,0.0,0", 100ms, core) == ParseResult::kBadFormat);
+    CHECK(balance::parse_usb_line("CMD,++1.0,0.0,0", 100ms, core) == ParseResult::kBadFormat);
     CHECK(balance::parse_usb_line("CMD,0.0,inf,1,0.0", 100ms, core) == ParseResult::kBadFormat);
     CHECK(balance::parse_usb_line("CMD,0.0,0.0,2,0.0", 100ms, core) == ParseResult::kBadFormat);
     CHECK(balance::parse_usb_line("CMD,0.0,0.0,1,nan", 100ms, core) == ParseResult::kBadFormat);
     CHECK(balance::parse_usb_line("TUNE,-5.0,0.0,0.5", 100ms, core) == ParseResult::kInvalidValue);
     CHECK(balance::parse_usb_line("TUNE,10.0,nan,0.5", 100ms, core) == ParseResult::kBadFormat);
     CHECK(balance::parse_usb_line("TUNE,10.0,0.0,0.5,0.0,120.0", 100ms, core) ==
+          ParseResult::kInvalidValue);
+    CHECK(balance::parse_usb_line("TUNE,10.0,0.0,0.5,25.0,18.0", 100ms, core) ==
+          ParseResult::kInvalidValue);
+    CHECK(balance::parse_usb_line("TUNE,10.0,0.0,0.5,-25.0,18.0", 100ms, core) ==
           ParseResult::kInvalidValue);
     CHECK(balance::parse_usb_line("STOPX", 100ms, core) == ParseResult::kUnknownCommand);
 
@@ -107,8 +135,8 @@ void test_mvp_nan_inf_and_tune_validation() {
     const bool accepted_inf = core.set_config(bad_cfg);
     CHECK(!accepted_inf);
 
-    // Live TUNE updates gains cleanly
-    CHECK(balance::parse_usb_line("TUNE,14.5,0.2,1.1,-1.5,20.0", 120ms, core) == ParseResult::kOk);
+    // Live TUNE updates gains cleanly (including explicit leading '+' sign)
+    CHECK(balance::parse_usb_line("TUNE,+14.5,0.2,1.1,-1.5,20.0", 120ms, core) == ParseResult::kOk);
     CHECK(std::fabs(core.config().kp - 14.5F) < 1e-4F);
     CHECK(std::fabs(core.config().target_angle_deg - (-1.5F)) < 1e-4F);
 }

@@ -16,6 +16,7 @@ data class ScooterSnapshot(
     val phonePitchDeg: Float,
     val tune: TuneSettings,
     val telemetry: PicoTelemetry,
+    val imuFresh: Boolean = true,
     /* NEXT ROUND (2.f, 3.a-c, 4.b.5-6):
     val arTracking: Boolean,
     val arX: Float,
@@ -113,7 +114,7 @@ class DeadmanHttpServer(
                     parseTuneParams(session.parameters, snapshotProvider().tune)
                         ?: return jsonError(
                             Response.Status.BAD_REQUEST,
-                            "Invalid /tune parameter (must be finite, gains >= 0, min_pwm in 0..95)",
+                            "Invalid /tune parameter (finite, gains >= 0, |target| <= 20, min_pwm in 0..95)",
                         )
                 onTuneRequest(updated)
                 jsonOk(statusJson(now))
@@ -159,10 +160,11 @@ class DeadmanHttpServer(
     internal fun buildStatusResponse(nowMs: Long): StatusResponse {
         val snap = snapshotProvider()
         val tel = snap.telemetry
+        val effectivelyArmed = snap.imuFresh && !tel.crashed && safetyGate.isArmed(nowMs)
         return StatusResponse(
-            armed = safetyGate.isArmed(nowMs),
+            armed = effectivelyArmed,
             estop = safetyGate.estopLatched,
-            remainingSec = safetyGate.remainingBudgetSec(nowMs),
+            remainingSec = if (effectivelyArmed) safetyGate.remainingBudgetSec(nowMs) else 0f,
             usb = snap.usbConnected,
             pitch = tel.pitchDeg,
             phonePitch = snap.phonePitchDeg,
@@ -224,29 +226,39 @@ class DeadmanHttpServer(
             </style></head><body>
             <h2>Pixel 4 Scooter Deadman</h2>
             <button id="hold">HOLD TO ARM (10s max trial)</button><br>
-            <button id="estop" onclick="fetch('/estop',{method:'POST'})">E-STOP</button>
+            <button id="estop">E-STOP</button>
             <!-- NEXT ROUND (4.a.2 & 4.a.3): Self-Test & Sim Mode buttons
             <button onclick="runSelfTest()">150ms Wiring Self-Test</button>
             <button onclick="toggleSim()">Toggle Pendulum Sim Mode</button>
             -->
             <pre id="st">Loading /status...</pre>
             <script>
-              let timer=null;
-              const hold=document.getElementById('hold'), st=document.getElementById('st');
+              let holding=false,timer=null,beatAc=null,beatFlight=null;
+              const hold=document.getElementById('hold'),estop=document.getElementById('estop'),st=document.getElementById('st');
               async function postJson(url,opts){
-                try{const r=await fetch(url,opts);st.textContent=JSON.stringify(await r.json(),null,2);}
-                catch(e){stop();st.textContent='DISCONNECTED: '+e;}
+                try{const r=await fetch(url,opts);const d=await r.json();st.textContent=JSON.stringify(d,null,2);return d;}
+                catch(e){if(e.name!=='AbortError'){stop();st.textContent='DISCONNECTED: '+e;}return null;}
               }
               const refreshStatus=()=>postJson('/status');
-              const beat=()=>postJson('/heartbeat',{method:'POST'});
-              function start(e){e.preventDefault();hold.setPointerCapture?.(e.pointerId);if(!timer){beat();timer=setInterval(beat,300);}}
-              function stop(){if(timer){clearInterval(timer);timer=null;fetch('/release',{method:'POST'}).catch(()=>{});}}
+              function beat(){
+                if(!holding||beatFlight)return;
+                beatAc=new AbortController();
+                beatFlight=postJson('/heartbeat',{method:'POST',signal:beatAc.signal}).then(d=>{if(holding&&d&&!d.armed)stop();}).finally(()=>{beatFlight=null;beatAc=null;});
+              }
+              function start(e){e.preventDefault();hold.setPointerCapture?.(e.pointerId);if(!holding){holding=true;beat();timer=setInterval(beat,300);}}
+              function stop(){
+                if(!holding&&!timer)return;
+                holding=false;if(timer){clearInterval(timer);timer=null;}
+                const pending=beatFlight;beatAc?.abort();
+                Promise.resolve(pending).finally(()=>fetch('/release',{method:'POST'}).then(r=>r.json()).then(d=>{if(!holding)st.textContent=JSON.stringify(d,null,2);}).catch(()=>{}));
+              }
               hold.addEventListener('pointerdown',start);
               hold.addEventListener('contextmenu',e=>e.preventDefault());
               ['pointerup','pointercancel','pointerleave'].forEach(ev=>hold.addEventListener(ev,stop));
+              estop.addEventListener('click',()=>{stop();postJson('/estop',{method:'POST'});});
               window.addEventListener('blur',stop);
               document.addEventListener('visibilitychange',()=>{if(document.hidden)stop();});
-              setInterval(()=>{if(!timer)refreshStatus();},600); refreshStatus();
+              setInterval(()=>{if(!holding&&!beatFlight)refreshStatus();},600); refreshStatus();
             </script></body></html>
             """.trimIndent()
     }

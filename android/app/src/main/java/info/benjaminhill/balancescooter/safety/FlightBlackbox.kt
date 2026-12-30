@@ -105,7 +105,7 @@ class FlightBlackbox(
         val rows = snapshot()
         if (rows.isEmpty()) return BlackboxSummary()
 
-        val armedRows = rows.filter { it.armed }
+        val armedRows = rows.filter { it.armed && !it.crashed }
         val armedCount = armedRows.size
         val sumSqPitch = armedRows.sumOf { (it.picoPitchDeg * it.picoPitchDeg).toDouble() }
         val saturated = armedRows.count { abs(it.leftPwm) >= 98f || abs(it.rightPwm) >= 98f }

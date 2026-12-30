@@ -98,6 +98,26 @@ class ScooterCliTests(unittest.TestCase):
                 scooter_cli.main(["--host", "127.0.0.1", "--port", str(srv.port), "tune", "--kp", "nan"])
             self.assertIn("HTTP 400", str(ctx.exception))
 
+    def test_rejects_nan_or_non_positive_duration_before_touching_server(self) -> None:
+        with _FakeDeadmanServer() as srv:
+            for bad_dur in ("nan", "inf", "-1.0", "0"):
+                with self.assertRaises(SystemExit) as ctx:
+                    scooter_cli.main(["--host", "127.0.0.1", "--port", str(srv.port), "trial", "--duration", bad_dur])
+                self.assertIn("Invalid --duration", str(ctx.exception))
+            self.assertEqual(srv.calls, [])
+
+    def test_rejects_out_of_range_port_and_handles_empty_csv_and_bad_json(self) -> None:
+        with self.assertRaises(SystemExit) as port_ctx:
+            scooter_cli.main(["--host", "127.0.0.1", "--port", "70000", "status"])
+        self.assertIn("Invalid --port", str(port_ctx.exception))
+
+        self.assertEqual(scooter_cli._csv_row_count(""), 0)
+        self.assertEqual(scooter_cli._csv_row_count("t_ms,armed\n"), 0)
+        self.assertEqual(scooter_cli._csv_row_count("t_ms,armed\n10,1\n"), 1)
+
+        with self.assertRaises(scooter_cli.CliError):
+            scooter_cli._parse_json("{truncated")
+
 
 if __name__ == "__main__":
     unittest.main()

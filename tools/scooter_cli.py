@@ -15,7 +15,9 @@ Round-1 MVP Commands:
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
+import math
 import sys
 import time
 import urllib.error
@@ -25,7 +27,7 @@ from pathlib import Path
 
 
 class CliError(OSError):
-    """Raised when the Pixel 4 Deadman HTTP server is unreachable or returns an HTTP error."""
+    """Raised when CLI inputs are invalid or the Pixel 4 Deadman server fails."""
 
 
 def _request(base_url: str, method: str, path: str, params: dict[str, object] | None = None) -> str:
@@ -43,12 +45,28 @@ def _request(base_url: str, method: str, path: str, params: dict[str, object] | 
         raise CliError(f"HTTP {err.code} {err.reason}: {body}") from err
     except urllib.error.URLError as err:
         raise CliError(f"Connection failed ({url}): {err.reason}") from err
+    except (http.client.HTTPException, OSError, UnicodeDecodeError) as err:
+        raise CliError(f"Transport error ({url}): {err}") from err
+
+
+def _parse_json(raw: str) -> dict[str, object]:
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as err:
+        raise CliError(f"Malformed JSON from server: {err}") from err
+    if not isinstance(parsed, dict):
+        raise CliError("Expected JSON object from server")
+    return parsed
 
 
 def _print_json(raw: str) -> dict[str, object]:
-    parsed: dict[str, object] = json.loads(raw)
+    parsed = _parse_json(raw)
     print(json.dumps(parsed, indent=2))
     return parsed
+
+
+def _csv_row_count(csv_text: str) -> int:
+    return max(0, len(csv_text.splitlines()) - 1)
 
 
 def cmd_status(base_url: str) -> int:
@@ -76,13 +94,15 @@ def cmd_tune(base_url: str, args: argparse.Namespace) -> int:
 
 def cmd_trial(base_url: str, duration_s: float, out_csv: str | None) -> int:
     """Execute a strict time-bounded trial (max 10.0s) with guaranteed Deadman release on exit."""
-    capped = max(0.2, min(10.0, duration_s))
+    if not math.isfinite(duration_s) or duration_s <= 0.0:
+        raise CliError(f"Invalid --duration {duration_s}: must be finite and > 0")
+    capped = min(10.0, max(0.2, duration_s))
     _request(base_url, "POST", "/flight/clear")
     start = time.monotonic()
     try:
         while (time.monotonic() - start) < capped:
-            status = json.loads(_request(base_url, "POST", "/heartbeat"))
-            if status.get("estop") or status.get("crashed"):
+            status = _parse_json(_request(base_url, "POST", "/heartbeat"))
+            if status.get("estop") or status.get("crashed") or not status.get("armed", True):
                 break
             time.sleep(0.25)
     finally:
@@ -94,7 +114,7 @@ def cmd_trial(base_url: str, duration_s: float, out_csv: str | None) -> int:
     if out_csv:
         csv_text = _request(base_url, "GET", "/flight.csv")
         Path(out_csv).write_text(csv_text, encoding="utf-8")
-        print(f"Saved {len(csv_text.splitlines()) - 1} flight rows -> {out_csv}", file=sys.stderr)
+        print(f"Saved {_csv_row_count(csv_text)} flight rows -> {out_csv}", file=sys.stderr)
 
     _print_json(_request(base_url, "GET", "/status"))
     return 0
@@ -104,7 +124,7 @@ def cmd_flight_csv(base_url: str, out_csv: str | None) -> int:
     csv_text = _request(base_url, "GET", "/flight.csv")
     if out_csv:
         Path(out_csv).write_text(csv_text, encoding="utf-8")
-        print(f"Saved {len(csv_text.splitlines()) - 1} flight rows -> {out_csv}")
+        print(f"Saved {_csv_row_count(csv_text)} flight rows -> {out_csv}")
     else:
         sys.stdout.write(csv_text)
     return 0
@@ -155,7 +175,12 @@ def cmd_flight_csv(base_url: str, out_csv: str | None) -> int:
 
 
 def _build_base_url(args: argparse.Namespace) -> str:
-    return f"http://{args.host}:{args.port}"
+    host = str(args.host).strip()
+    if not host:
+        raise CliError("Invalid --host: must not be empty")
+    if not (1 <= int(args.port) <= 65535):
+        raise CliError(f"Invalid --port {args.port}: must be in 1..65535")
+    return f"http://{host}:{args.port}"
 
 
 def build_parser() -> argparse.ArgumentParser:

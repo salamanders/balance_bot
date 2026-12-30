@@ -4,6 +4,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
@@ -29,7 +30,18 @@ data class ImuSample(
     val pitchDeg: Degrees = Degrees(0f),
     val pitchRateDps: Float = 0f,
     val yawRateDps: Float = 0f,
-)
+    val pitchUpdatedAtMs: Long = -1L,
+    val gyroUpdatedAtMs: Long = -1L,
+) {
+    fun isFresh(
+        nowMs: Long,
+        maxAgeMs: Long = 50L,
+    ): Boolean =
+        pitchUpdatedAtMs >= 0L &&
+            gyroUpdatedAtMs >= 0L &&
+            (nowMs - pitchUpdatedAtMs).coerceAtLeast(0L) <= maxAgeMs &&
+            (nowMs - gyroUpdatedAtMs).coerceAtLeast(0L) <= maxAgeMs
+}
 
 data class PicoTelemetry(
     val pitchDeg: Float = 0f,
@@ -72,6 +84,7 @@ data class TuneSettings(
                 kp >= 0f &&
                 ki >= 0f &&
                 kd >= 0f &&
+                abs(targetDeg) <= 20f &&
                 minPwm in 0f..95f
 
         fun validatedOrNull(
@@ -302,6 +315,7 @@ class SafetyGate(
     private val maxTrialDurationMs: Long = maxTrialDuration.inWholeMilliseconds
 
     private data class GateState(
+        val hostActive: Boolean = true,
         val estopLatched: Boolean = false,
         val lastHeartbeatMs: Long = -1L,
         val armedSinceMs: Long = -1L,
@@ -312,14 +326,25 @@ class SafetyGate(
     val estopLatched: Boolean
         get() = state.get().estopLatched
 
+    fun setHostActive(active: Boolean) {
+        state.updateAndGet { cur ->
+            if (active) {
+                cur.copy(hostActive = true)
+            } else {
+                cur.copy(hostActive = false, lastHeartbeatMs = -1L, armedSinceMs = -1L)
+            }
+        }
+    }
+
     fun receiveHeartbeat(nowMs: Long) {
         state.updateAndGet { cur ->
-            if (cur.estopLatched) {
+            if (!cur.hostActive || cur.estopLatched) {
                 cur
             } else {
-                val wasAlive = isDeadmanAlive(cur, nowMs)
-                val newArmedSince = if (!wasAlive || cur.armedSinceMs < 0L) nowMs else cur.armedSinceMs
-                cur.copy(lastHeartbeatMs = nowMs, armedSinceMs = newArmedSince)
+                val effectiveNow = maxOf(nowMs, cur.lastHeartbeatMs)
+                val wasAlive = isDeadmanAlive(cur, effectiveNow)
+                val newArmedSince = if (!wasAlive || cur.armedSinceMs < 0L) effectiveNow else cur.armedSinceMs
+                cur.copy(lastHeartbeatMs = effectiveNow, armedSinceMs = newArmedSince)
             }
         }
     }
@@ -329,11 +354,11 @@ class SafetyGate(
     }
 
     fun triggerEstop() {
-        state.set(GateState(estopLatched = true))
+        state.updateAndGet { cur -> cur.copy(estopLatched = true, lastHeartbeatMs = -1L, armedSinceMs = -1L) }
     }
 
     fun resetEstop() {
-        state.set(GateState(estopLatched = false))
+        state.updateAndGet { cur -> cur.copy(estopLatched = false, lastHeartbeatMs = -1L, armedSinceMs = -1L) }
     }
 
     fun isDeadmanAlive(nowMs: Long): Boolean = isDeadmanAlive(state.get(), nowMs)
@@ -345,18 +370,25 @@ class SafetyGate(
     fun remainingBudgetSec(nowMs: Long): Float {
         val cur = state.get()
         if (!isArmed(cur, nowMs)) return 0f
-        return (maxTrialDurationMs - (nowMs - cur.armedSinceMs)).coerceAtLeast(0L) / 1000f
+        val elapsedMs = (nowMs - cur.armedSinceMs).coerceAtLeast(0L)
+        return (maxTrialDurationMs - elapsedMs).coerceAtLeast(0L) / 1000f
     }
 
     private fun isDeadmanAlive(
         cur: GateState,
         nowMs: Long,
-    ): Boolean = !cur.estopLatched && cur.lastHeartbeatMs >= 0L && (nowMs - cur.lastHeartbeatMs) in 0..deadmanTimeoutMs
+    ): Boolean =
+        cur.hostActive &&
+            !cur.estopLatched &&
+            cur.lastHeartbeatMs >= 0L &&
+            (nowMs - cur.lastHeartbeatMs).coerceAtLeast(0L) <= deadmanTimeoutMs
 
     private fun isWithinTrialBudget(
         cur: GateState,
         nowMs: Long,
-    ): Boolean = cur.armedSinceMs >= 0L && (nowMs - cur.armedSinceMs) in 0..maxTrialDurationMs
+    ): Boolean =
+        cur.armedSinceMs >= 0L &&
+            (nowMs - cur.armedSinceMs).coerceAtLeast(0L) <= maxTrialDurationMs
 
     private fun isArmed(
         cur: GateState,

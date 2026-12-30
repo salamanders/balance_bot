@@ -34,6 +34,9 @@ namespace {
     const char* const end = begin + tok->size();
     if (*begin == '+') {
         ++begin;
+        if (begin == end || *begin == '+' || *begin == '-') {
+            return std::nullopt;
+        }
     }
     if (begin == end) {
         return std::nullopt;
@@ -93,7 +96,8 @@ bool BalanceCore::is_valid_config(const PidConfig& cfg) noexcept {
     return std::isfinite(cfg.kp) && std::isfinite(cfg.ki) && std::isfinite(cfg.kd) &&
            std::isfinite(cfg.target_angle_deg) && std::isfinite(cfg.integral_limit) &&
            std::isfinite(cfg.min_power_visible) && std::isfinite(cfg.crash_angle_deg) &&
-           cfg.kp >= 0.0F && cfg.ki >= 0.0F && cfg.kd >= 0.0F && cfg.integral_limit >= 0.0F &&
+           cfg.kp >= 0.0F && cfg.ki >= 0.0F && cfg.kd >= 0.0F &&
+           std::fabs(cfg.target_angle_deg) <= 20.0F && cfg.integral_limit >= 0.0F &&
            cfg.min_power_visible >= 0.0F && cfg.min_power_visible <= 95.0F &&
            cfg.crash_angle_deg > 10.0F && cfg.crash_angle_deg <= 80.0F;
 }
@@ -125,10 +129,6 @@ bool BalanceCore::apply_command(const HostCommand& cmd) noexcept {
         !valid_rates) {
         return false;
     }
-    if (!cmd.armed) {
-        latched_crash_ = false;
-        integral_term_ = 0.0F;
-    }
 
     if (cmd.phone_pitch_deg) {
         if (!cmd.phone_rates && has_prev_phone_pitch_ && cmd.timestamp > last_phone_packet_) {
@@ -143,6 +143,15 @@ bool BalanceCore::apply_command(const HostCommand& cmd) noexcept {
         phone_propagated_pitch_deg_ = *cmd.phone_pitch_deg;
         last_phone_packet_ = cmd.timestamp;
         has_prev_phone_pitch_ = true;
+    }
+
+    if (!cmd.armed) {
+        integral_term_ = 0.0F;
+        // Only clear crash latch once upright or resting on ~20 deg bumpers (keeps /status
+        // truthful)
+        if (!has_prev_phone_pitch_ || std::fabs(phone_propagated_pitch_deg_) <= 25.0F) {
+            latched_crash_ = false;
+        }
     }
 
     last_cmd_ = cmd;
@@ -217,7 +226,8 @@ ReflexOutput BalanceCore::step(std::chrono::duration<float> dt,
     }
     out.crashed = latched_crash_;
 
-    if (deadman_expired || latched_crash_ || consecutive_imu_errors_ > kMaxConsecutiveImuErrors) {
+    if (deadman_expired || latched_crash_ || !has_prev_phone_pitch_ ||
+        consecutive_imu_errors_ > kMaxConsecutiveImuErrors) {
         disarm(out);
         return out;
     }
@@ -372,10 +382,14 @@ ReflexOutput BalanceCore::run_self_test_tick(const ImuSample& sample, bool drv_f
 */
 
 float BalanceCore::apply_deadband(float pwm, float min_visible) noexcept {
-    if (min_visible <= 0.0F || std::fabs(pwm) < 0.05F) {
+    if (min_visible <= 0.0F) {
         return pwm;
     }
-    const float mag = min_visible + (std::fabs(pwm) * (1.0F - (min_visible / 100.0F)));
+    const float abs_pwm = std::fabs(pwm);
+    if (abs_pwm < 0.5F) {
+        return 0.0F;
+    }
+    const float mag = min_visible + (abs_pwm * (1.0F - (min_visible / 100.0F)));
     return std::copysign(mag, pwm);
 }
 

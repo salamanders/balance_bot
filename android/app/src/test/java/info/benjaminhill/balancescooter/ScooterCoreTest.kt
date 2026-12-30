@@ -2,6 +2,7 @@ package info.benjaminhill.balancescooter
 
 import info.benjaminhill.balancescooter.protocol.Degrees
 import info.benjaminhill.balancescooter.protocol.GyroRates
+import info.benjaminhill.balancescooter.protocol.ImuSample
 import info.benjaminhill.balancescooter.protocol.PhoneImuMath
 import info.benjaminhill.balancescooter.protocol.PicoProtocol
 import info.benjaminhill.balancescooter.protocol.PicoTelemetry
@@ -96,6 +97,8 @@ class ScooterCoreTest {
         assertNull(DeadmanHttpServer.parseTuneParams(mapOf("kd" to listOf("-0.5")), base))
         assertNull(DeadmanHttpServer.parseTuneParams(mapOf("min_pwm" to listOf("99")), base))
         assertNull(DeadmanHttpServer.parseTuneParams(mapOf("target" to listOf("abc")), base))
+        assertNull(DeadmanHttpServer.parseTuneParams(mapOf("target" to listOf("25.0")), base))
+        assertNull(DeadmanHttpServer.parseTuneParams(mapOf("target" to listOf("-20.5")), base))
 
         val ok = DeadmanHttpServer.parseTuneParams(mapOf("kp" to listOf("14.5"), "target" to listOf("-1.2")), base)
         assertNotNull(ok)
@@ -104,17 +107,34 @@ class ScooterCoreTest {
     }
 
     @Test
-    fun safetyGateEnforcesDeadmanAndTrialBudget() {
+    fun imuSampleFreshnessRequiresBothSensorsRecent() {
+        assertFalse(ImuSample().isFresh(1_000L))
+        assertFalse(ImuSample(pitchUpdatedAtMs = 1_000L).isFresh(1_000L))
+        assertFalse(ImuSample(gyroUpdatedAtMs = 1_000L).isFresh(1_000L))
+
+        val fresh = ImuSample(pitchUpdatedAtMs = 1_000L, gyroUpdatedAtMs = 995L)
+        assertTrue(fresh.isFresh(1_020L))
+        // 1 ms cross-thread read skew (sensor stamped 1000 right after reader sampled 999) stays fresh
+        assertTrue(fresh.isFresh(999L))
+        assertFalse(fresh.isFresh(1_060L))
+    }
+
+    @Test
+    fun safetyGateEnforcesDeadmanTrialBudgetSkewAndHostLifecycle() {
         val gate = SafetyGate(deadmanTimeout = 500.milliseconds, maxTrialDuration = 4.seconds)
         assertFalse(gate.isArmed(0L))
 
         gate.receiveHeartbeat(1_000L)
+        // Cross-thread 1 ms read skew must not drop motor nSLEEP mid-balance
+        assertTrue(gate.isArmed(999L))
         assertTrue(gate.isArmed(1_200L))
         assertFalse(gate.isArmed(1_600L))
 
         for (t in 2_000L..5_900L step 300L) {
             gate.receiveHeartbeat(t)
         }
+        // Out-of-order concurrent heartbeat thread must not reset armedSinceMs budget
+        gate.receiveHeartbeat(5_895L)
         assertTrue(gate.isArmed(5_900L))
         gate.receiveHeartbeat(6_100L)
         assertFalse(gate.isArmed(6_100L))
@@ -125,30 +145,50 @@ class ScooterCoreTest {
         gate.resetEstop()
         gate.receiveHeartbeat(8_000L)
         assertTrue(gate.isArmed(8_000L))
+
+        // Paused Activity blocks arming even if :8090 receives /heartbeat or /reset_estop
+        gate.setHostActive(false)
+        assertFalse(gate.isArmed(8_050L))
+        gate.resetEstop()
+        gate.receiveHeartbeat(8_100L)
+        assertFalse(gate.isArmed(8_100L))
+        gate.setHostActive(true)
+        gate.receiveHeartbeat(8_200L)
+        assertTrue(gate.isArmed(8_200L))
     }
 
     @Test
     fun flightBlackboxRingBufferAndCsv() {
-        val bb = FlightBlackbox(capacity = 3)
+        val bb = FlightBlackbox(capacity = 4)
         for (i in 1..4) {
             bb.record(
                 timestampMs = i * 20L,
                 armed = true,
                 telemetry =
                     PicoTelemetry(
-                        pitchDeg = i * 2f,
-                        leftPwm = if (i == 4) 100f else 20f,
+                        pitchDeg = if (i == 4) 60f else i * 2f,
+                        leftPwm = if (i == 3) 100f else 20f,
                         rightPwm = 20f,
+                        crashed = i == 4,
                     ),
                 phonePitchDeg = i * 2.1f,
             )
         }
-        assertEquals(listOf(40L, 60L, 80L), bb.snapshot().map { it.timestampMs })
+        bb.record(
+            timestampMs = 100L,
+            armed = false,
+            telemetry = PicoTelemetry(pitchDeg = 60f, crashed = true),
+            phonePitchDeg = 60f,
+        )
+        assertEquals(listOf(40L, 60L, 80L, 100L), bb.snapshot().map { it.timestampMs })
         val summary = bb.summarize()
-        assertEquals(3, summary.totalSamples)
-        assertEquals(8f, summary.maxAbsPitchDeg, 1e-3f)
-        assertTrue(summary.motorSaturationPct > 30f)
-        assertEquals(5, bb.toCsv().lines().size)
+        assertEquals(4, summary.totalSamples)
+        assertEquals(2, summary.armedSamples) // excludes crashed frame at 80L and disarmed at 100L
+        assertEquals(2, summary.crashFrames)
+        assertEquals(60f, summary.maxAbsPitchDeg, 1e-3f)
+        assertTrue(summary.rmsArmedPitchDeg < 6f)
+        assertTrue(summary.motorSaturationPct > 40f)
+        assertEquals(6, bb.toCsv().lines().size)
     }
 
     @Test

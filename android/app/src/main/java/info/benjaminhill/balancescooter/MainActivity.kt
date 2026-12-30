@@ -113,11 +113,13 @@ class MainActivity :
                 safetyGate = safetyGate,
                 blackbox = blackbox,
                 snapshotProvider = {
+                    val imu = latestImu.value
                     ScooterSnapshot(
                         usbConnected = usbBridge.connected.value,
-                        phonePitchDeg = latestImu.value.pitchDeg.value,
+                        phonePitchDeg = imu.pitchDeg.value,
                         tune = tuneSettings,
                         telemetry = usbBridge.telemetry.value,
+                        imuFresh = imu.isFresh(SystemClock.elapsedRealtime()),
                     )
                 },
                 onTuneRequest = { updated ->
@@ -139,8 +141,13 @@ class MainActivity :
             var nextTickMs = SystemClock.elapsedRealtime()
             while (isActive) {
                 val now = SystemClock.elapsedRealtime()
-                val armed = safetyGate.isArmed(now)
+                val tel = usbBridge.telemetry.value
+                if (tel.crashed) {
+                    safetyGate.release()
+                }
                 val imu = latestImu.value
+                val imuFresh = imu.isFresh(now)
+                val armed = imuFresh && !tel.crashed && safetyGate.isArmed(now)
 
                 /* NEXT ROUND (3.c & 4.b.4): Filter requestedVel/requestedTurn through HazardGrid
                 val advice = hazardGrid.filterDrive(...)
@@ -149,20 +156,21 @@ class MainActivity :
                     velocity = 0f,
                     turnRate = 0f,
                     armed = armed,
-                    phonePitchDeg = imu.pitchDeg,
-                    phoneRates = GyroRates(imu.pitchRateDps, imu.yawRateDps),
+                    phonePitchDeg = if (imuFresh) imu.pitchDeg else null,
+                    phoneRates = if (imuFresh) GyroRates(imu.pitchRateDps, imu.yawRateDps) else null,
                 )
                 tick++
                 if (tick % 2 == 0) {
                     blackbox.record(
                         timestampMs = now,
                         armed = armed,
-                        telemetry = usbBridge.telemetry.value,
+                        telemetry = tel,
                         phonePitchDeg = imu.pitchDeg.value,
                     )
                 }
                 if (tick % 4 == 0) {
-                    safetyUi.value = SafetyUiState(armed = armed, remainingSec = safetyGate.remainingBudgetSec(now))
+                    val remaining = if (armed) safetyGate.remainingBudgetSec(now) else 0f
+                    safetyUi.value = SafetyUiState(armed = armed, remainingSec = remaining)
                 }
                 nextTickMs += 10L
                 val waitMs = nextTickMs - SystemClock.elapsedRealtime()
@@ -216,6 +224,7 @@ class MainActivity :
 
     override fun onResume() {
         super.onResume()
+        safetyGate.setHostActive(true)
         deadmanUrlFlow.value = "http://${resolveWifiIp()}:8090"
         val handler = imuHandler
         sensorManager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)?.let {
@@ -228,9 +237,11 @@ class MainActivity :
     }
 
     override fun onPause() {
-        safetyGate.release()
-        usbBridge.sendEmergencyStop()
+        safetyGate.setHostActive(false)
         sensorManager.unregisterListener(this)
+        latestImu.value = ImuSample()
+        usbBridge.sendEmergencyStop()
+        safetyUi.value = SafetyUiState()
         super.onPause()
     }
 
@@ -244,17 +255,22 @@ class MainActivity :
     }
 
     override fun onSensorChanged(event: SensorEvent) {
+        val now = SystemClock.elapsedRealtime()
         when (event.sensor.type) {
             Sensor.TYPE_GAME_ROTATION_VECTOR -> {
                 SensorManager.getRotationMatrixFromVector(rotMatrixBuf, event.values)
                 val pitch = PhoneImuMath.uprightPitchDegFromRotationMatrix(rotMatrixBuf)
-                latestImu.update { it.copy(pitchDeg = pitch) }
+                latestImu.update { it.copy(pitchDeg = pitch, pitchUpdatedAtMs = now) }
             }
 
             Sensor.TYPE_GYROSCOPE -> {
                 val rates = PhoneImuMath.uprightRatesDpsFromGyro(event.values[0], event.values[1])
                 latestImu.update {
-                    it.copy(pitchRateDps = rates.pitchRateDps, yawRateDps = rates.yawRateDps)
+                    it.copy(
+                        pitchRateDps = rates.pitchRateDps,
+                        yawRateDps = rates.yawRateDps,
+                        gyroUpdatedAtMs = now,
+                    )
                 }
             }
         }

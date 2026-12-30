@@ -30,6 +30,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Low-latency (~1-2 ms) USB CDC serial link from Pixel 4 to Raspberry Pi Pico W.
@@ -39,7 +40,13 @@ class PicoUsbBridge(
     private val scope: CoroutineScope,
     private val onConnected: (PicoUsbBridge) -> Unit = {},
 ) : AutoCloseable {
+    private data class QueuedTx(
+        val epoch: Long,
+        val line: String,
+    )
+
     private val usbManager = context.getSystemService(Context.USB_SERVICE) as UsbManager
+    private val lifecycleLock = Any()
     private val writeLock = Any()
 
     @Volatile private var port: UsbSerialPort? = null
@@ -48,8 +55,9 @@ class PicoUsbBridge(
     private var receiverRegistered = false
     private var permissionRequestPending = false
 
-    private val txChannel = Channel<String>(capacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    private val txChannel = Channel<QueuedTx>(capacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     private val stopPending = AtomicBoolean(false)
+    private val stopEpoch = AtomicLong(0L)
 
     val connected: StateFlow<Boolean>
         field = MutableStateFlow(false)
@@ -116,66 +124,67 @@ class PicoUsbBridge(
         receiverRegistered = true
     }
 
-    fun tryConnect(): String {
-        if (port != null) return "Connected to Pico W"
-        val drivers = UsbSerialProber.getDefaultProber().findAllDrivers(usbManager)
-        if (drivers.isEmpty()) {
+    fun tryConnect(): String =
+        synchronized(lifecycleLock) {
+            if (port != null) return@synchronized "Connected to Pico W"
+            val drivers = UsbSerialProber.getDefaultProber().findAllDrivers(usbManager)
+            if (drivers.isEmpty()) {
+                permissionRequestPending = false
+                statusText.value = "No USB serial device found"
+                return@synchronized statusText.value
+            }
+
+            val driver = drivers.firstOrNull { it.device.vendorId == PICO_VENDOR_ID } ?: drivers.first()
+            val device = driver.device
+            if (!usbManager.hasPermission(device)) {
+                if (!permissionRequestPending) {
+                    permissionRequestPending = true
+                    val pi =
+                        PendingIntent.getBroadcast(
+                            context,
+                            0,
+                            Intent(ACTION_USB_PERMISSION).setPackage(context.packageName),
+                            PendingIntent.FLAG_MUTABLE,
+                        )
+                    usbManager.requestPermission(device, pi)
+                }
+                statusText.value = "Approve USB popup..."
+                return@synchronized statusText.value
+            }
             permissionRequestPending = false
-            statusText.value = "No USB serial device found"
-            return statusText.value
-        }
 
-        val driver = drivers.firstOrNull { it.device.vendorId == PICO_VENDOR_ID } ?: drivers.first()
-        val device = driver.device
-        if (!usbManager.hasPermission(device)) {
-            if (!permissionRequestPending) {
-                permissionRequestPending = true
-                val pi =
-                    PendingIntent.getBroadcast(
-                        context,
-                        0,
-                        Intent(ACTION_USB_PERMISSION).setPackage(context.packageName),
-                        PendingIntent.FLAG_MUTABLE,
-                    )
-                usbManager.requestPermission(device, pi)
+            val connection =
+                usbManager.openDevice(device) ?: run {
+                    statusText.value = "Failed to open USB device"
+                    return@synchronized statusText.value
+                }
+            val serialPort =
+                driver.ports.firstOrNull() ?: run {
+                    connection.close()
+                    statusText.value = "No CDC serial port exposed"
+                    return@synchronized statusText.value
+                }
+            try {
+                serialPort.open(connection)
+                port = serialPort
+                serialPort.setParameters(115200, 8, UsbSerialPort.STOPBITS_1, UsbSerialPort.PARITY_NONE)
+                serialPort.dtr = true
+                serialPort.rts = true
+                connected.value = true
+                startIoLoops(serialPort)
+                onConnected(this)
+                statusText.value = "Connected to Pico W"
+                statusText.value
+            } catch (e: IOException) {
+                Log.w(TAG, "USB open failed", e)
+                if (port == null) {
+                    connection.close()
+                }
+                disconnect()
+                statusText.value = "USB open error: ${e.message}"
+                statusText.value
             }
-            statusText.value = "Approve USB popup..."
-            return statusText.value
         }
-        permissionRequestPending = false
-
-        val connection =
-            usbManager.openDevice(device) ?: run {
-                statusText.value = "Failed to open USB device"
-                return statusText.value
-            }
-        val serialPort =
-            driver.ports.firstOrNull() ?: run {
-                connection.close()
-                statusText.value = "No CDC serial port exposed"
-                return statusText.value
-            }
-        return try {
-            serialPort.open(connection)
-            port = serialPort
-            serialPort.setParameters(115200, 8, UsbSerialPort.STOPBITS_1, UsbSerialPort.PARITY_NONE)
-            serialPort.dtr = true
-            serialPort.rts = true
-            connected.value = true
-            startIoLoops(serialPort)
-            onConnected(this)
-            statusText.value = "Connected to Pico W"
-            statusText.value
-        } catch (e: IOException) {
-            Log.w(TAG, "USB open failed", e)
-            if (port == null) {
-                connection.close()
-            }
-            disconnect()
-            statusText.value = "USB open error: ${e.message}"
-            statusText.value
-        }
-    }
 
     fun sendCommand(
         velocity: Float,
@@ -185,13 +194,18 @@ class PicoUsbBridge(
         phoneRates: GyroRates? = null,
     ) {
         if (stopPending.get()) return
+        val epoch = stopEpoch.get()
         txChannel.trySend(
-            PicoProtocol.formatCommand(
-                velocity = velocity,
-                turnRate = turnRate,
-                armed = armed,
-                phonePitchDeg = phonePitchDeg,
-                phoneRates = phoneRates,
+            QueuedTx(
+                epoch = epoch,
+                line =
+                    PicoProtocol.formatCommand(
+                        velocity = velocity,
+                        turnRate = turnRate,
+                        armed = armed,
+                        phonePitchDeg = phonePitchDeg,
+                        phoneRates = phoneRates,
+                    ),
             ),
         )
     }
@@ -216,13 +230,16 @@ class PicoUsbBridge(
     */
 
     fun sendEmergencyStop() {
+        val myEpoch = stopEpoch.incrementAndGet()
         stopPending.set(true)
         drainTxChannel()
         scope.launch(Dispatchers.IO) {
             try {
                 writeSync("STOP\n")
             } finally {
-                stopPending.set(false)
+                if (stopEpoch.get() == myEpoch) {
+                    stopPending.set(false)
+                }
             }
         }
     }
@@ -239,16 +256,26 @@ class PicoUsbBridge(
         }
     }
 
-    private fun writeSync(text: String) {
+    private fun writeSync(
+        text: String,
+        requiredEpoch: Long? = null,
+    ) {
         val activePort = port ?: return
+        var failedPort: UsbSerialPort? = null
         synchronized(writeLock) {
             if (port !== activePort) return
+            if (requiredEpoch != null && (stopPending.get() || requiredEpoch != stopEpoch.get())) {
+                return
+            }
             try {
                 activePort.write(text.toByteArray(Charsets.US_ASCII), 40)
             } catch (e: IOException) {
                 Log.w(TAG, "USB write dropped; closing link", e)
-                disconnect()
+                failedPort = activePort
             }
+        }
+        if (failedPort != null) {
+            disconnect(expectedPort = failedPort)
         }
     }
 
@@ -257,11 +284,9 @@ class PicoUsbBridge(
         writerJob?.cancel()
         writerJob =
             scope.launch(Dispatchers.IO) {
-                for (line in txChannel) {
+                for (item in txChannel) {
                     if (!isActive || port !== activePort) break
-                    if (!stopPending.get()) {
-                        writeSync(line)
-                    }
+                    writeSync(item.line, requiredEpoch = item.epoch)
                 }
             }
 
@@ -279,7 +304,7 @@ class PicoUsbBridge(
                     }
                     var nl = rxBuffer.indexOf('\n')
                     while (nl >= 0) {
-                        val line = rxBuffer.substring(0, nl)
+                        val line = rxBuffer.substring(0, nl).trim()
                         rxBuffer.delete(0, nl + 1)
                         if (line.startsWith("TEL,")) {
                             PicoProtocol.parseTelemetry(line)?.let { telemetry.value = it }
@@ -297,50 +322,59 @@ class PicoUsbBridge(
                 }
 
                 override fun onRunError(e: Exception) {
+                    if (port !== activePort) return
                     Log.w(TAG, "USB serial RX stopped", e)
-                    disconnect()
+                    disconnect(expectedPort = activePort)
                 }
             }
         ioManager = SerialInputOutputManager(activePort, listener).also { it.start() }
     }
 
-    fun disconnect() {
-        writerJob?.cancel()
-        writerJob = null
-        drainTxChannel()
-        stopPending.set(false)
-        permissionRequestPending = false
-        ioManager?.let { mgr ->
-            mgr.listener = null
-            mgr.stop()
-        }
-        ioManager = null
-        synchronized(writeLock) {
-            val closingPort = port
-            port = null
-            if (closingPort != null) {
-                try {
-                    closingPort.write("STOP\n".toByteArray(Charsets.US_ASCII), 25)
-                } catch (_: IOException) {
-                }
-                try {
-                    closingPort.close()
-                } catch (_: IOException) {
+    fun disconnect(expectedPort: UsbSerialPort? = null) {
+        synchronized(lifecycleLock) {
+            if (expectedPort != null && port !== expectedPort) return
+            stopEpoch.incrementAndGet()
+            writerJob?.cancel()
+            writerJob = null
+            drainTxChannel()
+            stopPending.set(false)
+            if (expectedPort == null) {
+                permissionRequestPending = false
+            }
+            ioManager?.let { mgr ->
+                mgr.listener = null
+                mgr.stop()
+            }
+            ioManager = null
+            synchronized(writeLock) {
+                val closingPort = port
+                port = null
+                if (closingPort != null) {
+                    try {
+                        closingPort.write("STOP\n".toByteArray(Charsets.US_ASCII), 25)
+                    } catch (_: IOException) {
+                    }
+                    try {
+                        closingPort.close()
+                    } catch (_: IOException) {
+                    }
                 }
             }
+            connected.value = false
+            telemetry.value = PicoTelemetry()
         }
-        connected.value = false
-        telemetry.value = PicoTelemetry()
     }
 
     override fun close() {
-        disconnect()
-        if (receiverRegistered) {
-            try {
-                context.unregisterReceiver(usbReceiver)
-            } catch (_: IllegalArgumentException) {
+        synchronized(lifecycleLock) {
+            disconnect()
+            if (receiverRegistered) {
+                try {
+                    context.unregisterReceiver(usbReceiver)
+                } catch (_: IllegalArgumentException) {
+                }
+                receiverRegistered = false
             }
-            receiverRegistered = false
         }
     }
 

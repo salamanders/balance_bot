@@ -188,6 +188,20 @@ int main() {
     uint32_t tick_count = 0;
 
     while (true) {
+        sleep_until(next_tick);
+        next_tick = delayed_by_ms(next_tick, 10);
+        if (absolute_time_diff_us(get_absolute_time(), next_tick) < 0) {
+            next_tick = make_timeout_time_ms(10);
+        }
+        watchdog_update();
+        ++tick_count;
+
+        const uint64_t now_us = to_us_since_boot(get_absolute_time());
+        const std::chrono::duration<float> dt = std::chrono::microseconds{now_us - last_us};
+        last_us = now_us;
+        const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::microseconds{now_us});
+
         for (size_t rx_budget = 0; rx_budget < kMaxUsbRxBytesPerTick; ++rx_budget) {
             const int ch = getchar_timeout_us(0);
             if (ch == PICO_ERROR_TIMEOUT) {
@@ -195,7 +209,6 @@ int main() {
             }
             if (ch == '\n' || ch == '\r') {
                 if (!discard_line && line_len > 0) {
-                    const std::chrono::milliseconds now{to_ms_since_boot(get_absolute_time())};
                     // Malformed USB noise lines are intentionally dropped without side effects
                     (void)balance::parse_usb_line(std::string_view{line_buf.data(), line_len}, now,
                                                   core);
@@ -210,20 +223,6 @@ int main() {
                 }
             }
         }
-
-        sleep_until(next_tick);
-        next_tick = delayed_by_ms(next_tick, 10);
-        if (absolute_time_diff_us(get_absolute_time(), next_tick) < 0) {
-            next_tick = make_timeout_time_ms(10);
-        }
-        watchdog_update();
-        ++tick_count;
-
-        const uint64_t now_us = to_us_since_boot(get_absolute_time());
-        const std::chrono::duration<float> dt = std::chrono::microseconds{now_us - last_us};
-        last_us = now_us;
-        const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::microseconds{now_us});
 
         const balance::ReflexOutput out = core.step(dt, now);
 
