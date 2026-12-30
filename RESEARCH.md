@@ -1,6 +1,6 @@
 # RESEARCH.md — Pixel 4 + Pico W Self-Balancing Scooter Context & Decision Log
 
-> **Purpose for Autonomous Agents:** This document captures the hardware inventory audit, architectural tradeoffs, rejected alternatives, Pixel 4 vision/ARCore constraints, and power/wiring gotchas established on **2026-12-28** when pivoting `balance_bot` from the legacy Raspberry Pi + PiconZero Python stack ([`archive/python/`](archive/python/)) to the **Pico W (C++20) + Pixel 4 (Kotlin)** split-brain architecture. Read this alongside [`AGENTS.md`](AGENTS.md) and [`JOURNAL.md`](JOURNAL.md) before modifying hardware mappings, power, or vision code.
+> **Purpose for Autonomous Agents:** This document captures the hardware inventory audit, architectural tradeoffs, rejected alternatives, Pixel 4 vision/ARCore constraints, and power/wiring gotchas established on **2026-12-28** when pivoting `balance_bot` from the legacy Raspberry Pi + PiconZero Python stack ([`archive/python/`](archive/python/)) to the **Pico W (C++20) + Pixel 4 (Kotlin)** split-brain architecture. Read this alongside [`AGENTS.md`](AGENTS.md) and [`JOURNAL.md`](JOURNAL.md) before modifying hardware mappings, power, or vision code. **For the exact Round-1 MVP inter-device wire/HTTP grammar, timeouts, error behavior, and config persistence rules, see [`protocol/INTERFACE_CONTRACT.md`](protocol/INTERFACE_CONTRACT.md).**
 
 ---
 

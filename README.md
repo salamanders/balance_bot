@@ -2,6 +2,7 @@
 
 Two-wheel self-balancing robot pairing a **Raspberry Pi Pico W (C++ 100 Hz PID reflex loop)** with a **Google Pixel 4 (100 Hz USB IMU stream + port-8090 Deadman web switch + flight blackbox CSV)**.
 
+* **Inter-device API, timing, error & config contract:** [`protocol/INTERFACE_CONTRACT.md`](protocol/INTERFACE_CONTRACT.md) (golden vectors: [`protocol/wire_vectors.txt`](protocol/wire_vectors.txt))
 * **Architecture & hardware decision log (read first for agents resuming work):** [`RESEARCH.md`](RESEARCH.md)
 * **Round-2+ code** (ARCore SLAM, YOLOE-11s TFLite, `HazardGrid`, external MPU-6050 I2C, `MAP`/`SELFTEST`/`SIM` modes) is preserved in-place inside `NEXT ROUND` comments across `pico/`, `android/`, and `tools/scooter_cli.py` — grep `NEXT ROUND` to re-enable.
 * Legacy Raspberry Pi + PiconZero Python stack: [`archive/python/`](archive/python/) | Rules: [`AGENTS.md`](AGENTS.md) | Log: [`JOURNAL.md`](JOURNAL.md) | 3D parts: [`printed_parts/`](printed_parts/).
