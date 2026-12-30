@@ -76,6 +76,8 @@ class MainActivity :
     private var imuThread: HandlerThread? = null
     private var imuHandler: Handler? = null
 
+    private val tuneLock = Any()
+
     @Volatile private var tuneSettings = TuneSettings()
 
     /* NEXT ROUND (2.g, 2.h, 3.a-3.c): Vision / ARCore / YOLOE / HazardGrid & remote drive fields
@@ -98,7 +100,9 @@ class MainActivity :
         super.onCreate(savedInstanceState)
         usbBridge =
             PicoUsbBridge(this, lifecycleScope) { bridge ->
-                bridge.sendTune(tuneSettings)
+                synchronized(tuneLock) {
+                    bridge.sendTune(tuneSettings)
+                }
             }
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         imuThread =
@@ -123,8 +127,10 @@ class MainActivity :
                     )
                 },
                 onTuneRequest = { updated ->
-                    tuneSettings = updated
-                    usbBridge.sendTune(updated)
+                    synchronized(tuneLock) {
+                        tuneSettings = updated
+                        usbBridge.sendTune(updated)
+                    }
                 },
                 onImmediateStop = { usbBridge.sendEmergencyStop() },
             ).also { server ->
@@ -147,7 +153,7 @@ class MainActivity :
                 }
                 val imu = latestImu.value
                 val imuFresh = imu.isFresh(now)
-                val armed = imuFresh && !tel.crashed && safetyGate.isArmed(now)
+                val armed = usbBridge.connected.value && imuFresh && !tel.crashed && safetyGate.isArmed(now)
 
                 /* NEXT ROUND (3.c & 4.b.4): Filter requestedVel/requestedTurn through HazardGrid
                 val advice = hazardGrid.filterDrive(...)

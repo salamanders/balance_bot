@@ -12,6 +12,7 @@ import info.benjaminhill.balancescooter.protocol.TuneSettings
 import info.benjaminhill.balancescooter.safety.BlackboxSummary
 import info.benjaminhill.balancescooter.safety.DeadmanHttpServer
 import info.benjaminhill.balancescooter.safety.FlightBlackbox
+import info.benjaminhill.balancescooter.safety.ScooterSnapshot
 import info.benjaminhill.balancescooter.safety.StatusResponse
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -90,7 +91,7 @@ class ScooterCoreTest {
     }
 
     @Test
-    fun tuneValidationRejectsNanInfAndOutOfBounds() {
+    fun tuneValidationRejectsNanInfUnknownKeysAndAcceptsTargetDegAlias() {
         val base = TuneSettings()
         assertNull(DeadmanHttpServer.parseTuneParams(mapOf("kp" to listOf("nan")), base))
         assertNull(DeadmanHttpServer.parseTuneParams(mapOf("ki" to listOf("Infinity")), base))
@@ -98,12 +99,51 @@ class ScooterCoreTest {
         assertNull(DeadmanHttpServer.parseTuneParams(mapOf("min_pwm" to listOf("99")), base))
         assertNull(DeadmanHttpServer.parseTuneParams(mapOf("target" to listOf("abc")), base))
         assertNull(DeadmanHttpServer.parseTuneParams(mapOf("target" to listOf("25.0")), base))
-        assertNull(DeadmanHttpServer.parseTuneParams(mapOf("target" to listOf("-20.5")), base))
+        assertNull(DeadmanHttpServer.parseTuneParams(mapOf("target_deg" to listOf("-20.5")), base))
+        // Unknown typo keys, duplicate values, and conflicting target vs target_deg must return HTTP 400 (null)
+        assertNull(DeadmanHttpServer.parseTuneParams(mapOf("min-pwm" to listOf("20.0")), base))
+        assertNull(DeadmanHttpServer.parseTuneParams(mapOf("kp" to listOf("10.0", "14.0")), base))
+        assertNull(DeadmanHttpServer.parseTuneParams(mapOf("target" to listOf("1.0"), "target_deg" to listOf("-1.0")), base))
 
         val ok = DeadmanHttpServer.parseTuneParams(mapOf("kp" to listOf("14.5"), "target" to listOf("-1.2")), base)
         assertNotNull(ok)
         assertEquals(14.5f, ok!!.kp, 1e-4f)
         assertEquals(-1.2f, ok.targetDeg, 1e-4f)
+
+        val okAlias = DeadmanHttpServer.parseTuneParams(mapOf("target_deg" to listOf("2.25")), base)
+        assertNotNull(okAlias)
+        assertEquals(2.25f, okAlias!!.targetDeg, 1e-4f)
+    }
+
+    @Test
+    fun statusRequiresUsbConnectedToReportArmed() {
+        val gate = SafetyGate()
+        gate.receiveHeartbeat(1_000L)
+        var usbConnected = false
+        val server =
+            DeadmanHttpServer(
+                safetyGate = gate,
+                blackbox = FlightBlackbox(),
+                snapshotProvider = {
+                    ScooterSnapshot(
+                        usbConnected = usbConnected,
+                        phonePitchDeg = 1.5f,
+                        tune = TuneSettings(),
+                        telemetry = PicoTelemetry(),
+                        imuFresh = true,
+                    )
+                },
+                onTuneRequest = {},
+                onImmediateStop = {},
+            )
+        val unplugged = server.buildStatusResponse(1_100L)
+        assertFalse(unplugged.armed)
+        assertEquals(0f, unplugged.remainingSec, 1e-4f)
+
+        usbConnected = true
+        val plugged = server.buildStatusResponse(1_100L)
+        assertTrue(plugged.armed)
+        assertTrue(plugged.remainingSec > 9f)
     }
 
     @Test

@@ -10,6 +10,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlin.math.abs
 
 data class ScooterSnapshot(
     val usbConnected: Boolean,
@@ -114,7 +115,7 @@ class DeadmanHttpServer(
                     parseTuneParams(session.parameters, snapshotProvider().tune)
                         ?: return jsonError(
                             Response.Status.BAD_REQUEST,
-                            "Invalid /tune parameter (finite, gains >= 0, |target| <= 20, min_pwm in 0..95)",
+                            "Invalid /tune parameter (keys: kp,ki,kd,target|target_deg,min_pwm; finite, gains>=0, |target|<=20, min_pwm 0..95)",
                         )
                 onTuneRequest(updated)
                 jsonOk(statusJson(now))
@@ -160,7 +161,7 @@ class DeadmanHttpServer(
     internal fun buildStatusResponse(nowMs: Long): StatusResponse {
         val snap = snapshotProvider()
         val tel = snap.telemetry
-        val effectivelyArmed = snap.imuFresh && !tel.crashed && safetyGate.isArmed(nowMs)
+        val effectivelyArmed = snap.usbConnected && snap.imuFresh && !tel.crashed && safetyGate.isArmed(nowMs)
         return StatusResponse(
             armed = effectivelyArmed,
             estop = safetyGate.estopLatched,
@@ -191,6 +192,7 @@ class DeadmanHttpServer(
 
     companion object {
         internal val json = Json { encodeDefaults = true }
+        private val TUNE_PARAM_KEYS = setOf("kp", "ki", "kd", "target", "target_deg", "min_pwm")
 
         internal fun encodeStatusJson(status: StatusResponse): String = json.encodeToString(status)
 
@@ -198,17 +200,34 @@ class DeadmanHttpServer(
             params: Map<String, List<String>>,
             current: TuneSettings,
         ): TuneSettings? {
+            if (!TUNE_PARAM_KEYS.containsAll(params.keys)) return null
+
+            fun parseSingle(key: String): Float? = params[key]?.singleOrNull()?.toFiniteFloatOrNull()
+
             fun resolve(
                 key: String,
                 fallback: Float,
-            ): Float? {
-                val raw = params[key]?.firstOrNull() ?: return fallback
-                return raw.toFiniteFloatOrNull()
-            }
+            ): Float? = if (key in params) parseSingle(key) else fallback
+
             val kp = resolve("kp", current.kp) ?: return null
             val ki = resolve("ki", current.ki) ?: return null
             val kd = resolve("kd", current.kd) ?: return null
-            val targetDeg = resolve("target", current.targetDeg) ?: return null
+            val targetDeg =
+                when {
+                    "target" in params && "target_deg" in params -> {
+                        val a = parseSingle("target") ?: return null
+                        val b = parseSingle("target_deg") ?: return null
+                        if (abs(a - b) > 1e-4f) return null else a
+                    }
+
+                    "target_deg" in params -> {
+                        parseSingle("target_deg") ?: return null
+                    }
+
+                    else -> {
+                        resolve("target", current.targetDeg) ?: return null
+                    }
+                }
             val minPwm = resolve("min_pwm", current.minPwm) ?: return null
             return TuneSettings.validatedOrNull(kp, ki, kd, targetDeg, minPwm)
         }

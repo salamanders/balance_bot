@@ -98,7 +98,7 @@ Every timeout is nested from fastest (hardware/reflex) to slowest (Wi-Fi human d
 * **Buffer Limits:**
   * **Pico RX (`BalanceCore::kMaxUsbLineBytes`):** Max **`127` payload bytes** (`line.size() < 128`). Lines `>= 128` bytes set `discard_line = true` until the next `\r` or `\n` and are dropped without corrupting the subsequent line. Max **`512` bytes** drained from USB FIFO per 10 ms tick.
   * **Android RX (`MAX_RX_LINE_CHARS`):** Max **`512` chars** buffered; cleared if `> 512` chars accumulate without `\n`.
-  * **Android TX Buffering:** `CMD` uses a 1-slot **`Channel.CONFLATED`** (`40 ms` USB write timeout) so slow writes overwrite un-sent frames rather than building a FIFO lag queue. `TUNE` and `STOP` bypass `txChannel` directly to `writeSync`.
+  * **Android TX Buffering:** `CMD` uses a 1-slot **`Channel.CONFLATED`** (`40 ms` USB write timeout) so slow writes overwrite un-sent frames rather than building a FIFO lag queue. `TUNE` uses an atomic conflated slot (`pendingTuneLine`) drained on a single-lane dispatcher (`Dispatchers.IO.limitedParallelism(1)`) so back-to-back updates never write out of order.
 
 ### 3.2 Numeric Grammar (Pico `parse_usb_line`)
 * **Floats (`consume_float`):** Parsed via `std::from_chars`. Must be finite (`nan`, `inf`, `-inf` rejected). Optional single leading `+` or `-` (`+-1.0` and `++1.0` rejected). Empty tokens and trailing commas (`CMD,0,0,1,`) rejected (`kBadFormat`).
@@ -195,11 +195,11 @@ TEL,<pitch_deg>,<pitch_rate_dps>,<yaw_rate_dps>,<left_pwm>,<right_pwm>,<drivers_
 | `GET /status` | — | `StatusResponse` JSON | — | Read-only snapshot of arming, IMU, Pico telemetry, tune & blackbox stats. |
 | `GET /flight.csv` | — | `text/csv` (header + $\le 2000$ rows) | — | Read-only dump of the 50 Hz `FlightBlackbox` ring buffer (`~40 s`). |
 | `POST /flight/clear` | — | `StatusResponse` JSON | — | Clears `FlightBlackbox` ring buffer (used by `scooter_cli.py trial` at trial start). |
-| `POST /heartbeat` | — | `StatusResponse` JSON | — | Renews `1.5 s` Deadman window (up to `10.0 s` trial cap) **iff** `hostActive && !estopLatched`. *(Note: inspect `armed` in response—may still be `false` if IMU stale, crashed, paused, or 10 s budget spent!)* |
+| `POST /heartbeat` | — | `StatusResponse` JSON | — | Renews `1.5 s` Deadman window (up to `10.0 s` trial cap) **iff** `hostActive && !estopLatched`. *(Note: inspect `armed` in response—will be `false` if USB unplugged, IMU stale, crashed, paused, or 10 s budget spent!)* |
 | `POST /release` | — | `StatusResponse` JSON | — | Clears `SafetyGate` heartbeat/trial timers and calls `usbBridge.sendEmergencyStop()` (`"STOP\n"`). |
 | `POST /estop` | — | `StatusResponse` JSON | — | Latches `estopLatched = true` and sends `"STOP\n"`. Blocks all `/heartbeat` arming until `/reset_estop`. |
 | `POST /reset_estop` | — | `StatusResponse` JSON | — | Clears `estopLatched = false` (remains disarmed until a subsequent `/heartbeat`). |
-| `POST /tune` | `kp`, `ki`, `kd`, `target`, `min_pwm` *(all optional)* | `StatusResponse` JSON | `400 Bad Request` | Merges supplied query params over current `tuneSettings`, validates bounds, updates `tuneSettings`, and sends USB `TUNE` to Pico. |
+| `POST /tune` | `kp`, `ki`, `kd`, `target`\|`target_deg`, `min_pwm` *(all optional)* | `StatusResponse` JSON | `400 Bad Request` | Rejects unknown/duplicate keys (`400`), merges supplied params over `tuneSettings`, validates bounds, and conflates onto single-lane USB `TUNE` TX. |
 | *Any other method/path* | — | — | `404 Not Found` | Returns `{"error":"Unknown endpoint: <METHOD> <PATH>"}`. |
 
 ### 4.3 JSON Schemas
@@ -236,13 +236,14 @@ All JSON responses serialize default values explicitly (`Json { encodeDefaults =
   }
 }
 ```
-* **Effective `armed` Invariant:** `StatusResponse.armed` (and `remaining_s > 0`) is `true` **iff all 5 conditions hold simultaneously**:
-  1. `SafetyGate.hostActive == true` (`MainActivity` is in foreground / resumed)
-  2. `SafetyGate.estopLatched == false`
-  3. Last `POST /heartbeat` was $\le 1,500\text{ ms}$ ago
-  4. Current continuous hold duration is $\le 10,000\text{ ms}$
-  5. `ImuSample.isFresh(now, 50 ms) == true` **AND** `telemetry.crashed == false`
-* **`POST /tune` Parameter Mapping Note:** The HTTP query parameter for equilibrium angle is **`target`** (`/tune?target=-1.2`), whereas the serialized JSON field inside `tune` is **`target_deg`**. Validation bounds match Pico identically (`kp, ki, kd >= 0`, `|target| <= 20`, `min_pwm in 0..95`, all finite); invalid requests return HTTP `400` with `{"error":"Invalid /tune parameter (finite, gains >= 0, |target| <= 20, min_pwm in 0..95)"}`.
+* **Effective `armed` Invariant:** `StatusResponse.armed` (and `remaining_s > 0`) is `true` **iff all 6 conditions hold simultaneously**:
+  1. `usbConnected == true` (Pico W CDC link is open; prevents phantom `0.00° RMS` trials when unplugged)
+  2. `SafetyGate.hostActive == true` (`MainActivity` is in foreground / resumed)
+  3. `SafetyGate.estopLatched == false`
+  4. Last `POST /heartbeat` was $\le 1,500\text{ ms}$ ago
+  5. Current continuous hold duration is $\le 10,000\text{ ms}$
+  6. `ImuSample.isFresh(now, 50 ms) == true` **AND** `telemetry.crashed == false`
+* **`POST /tune` Query Validation:** Accepts either **`target`** or **`target_deg`** (matching the JSON schema key `"target_deg"`; passing both with conflicting values returns `400`). Unknown query keys (e.g., `?min-pwm=20`), duplicate keys, non-finite numbers, or out-of-bounds values (`kp, ki, kd >= 0`, `|target| <= 20`, `min_pwm in 0..95`) return HTTP `400` instead of silently succeeding.
 
 #### `GET /flight.csv` Schema (`50 Hz`, max `2,000` data rows)
 ```csv

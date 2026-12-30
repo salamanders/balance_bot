@@ -367,3 +367,16 @@ When appending new entries to this file, use the following Markdown template:
 * **Learning / Root Cause:** Cross-boundary timing assumptions (sleeping between RX drain and PID actuation, cross-thread `elapsedRealtime()` ordering, or Python `min(10.0, float('nan')) == 10.0`) pass happy-path unit tests unless explicitly challenged with adversarial failure scenarios.
 * **Action / Rules Updated:** Added shared wire vectors and regression tests across C++20, Kotlin, and Python test suites.
 ---
+
+### 2026-12-30 - Interface-Contract Seam Audit & 3 Cross-Device Fixes
+* **Hypothesis / Goal:** Writing down the formal multi-device spec (`protocol/INTERFACE_CONTRACT.md`) should expose cross-boundary mismatches that single-component code reviews miss.
+* **Experiment / What We Tried:**
+  1. **Blocked phantom `0.00° RMS` trials when USB is unplugged (`MainActivity.kt`, `DeadmanHttpServer.kt`):** Added `usbConnected` to the effective `armed` invariant (`usbBridge.connected.value && imuFresh && !tel.crashed && safetyGate.isArmed(now)`). Previously, running a trial with Pico unplugged reported `"armed": true, "usb": false` and logged `150` `"armed": 1` blackbox samples at `0.00°` pitch. Now `/heartbeat` returns `"armed": false` immediately so both the web Deadman and `scooter_cli.py trial` abort on beat 1 with `armed_samples: 0`.
+  2. **Closed silent `200 OK` no-op on `/tune?target_deg=` & misspelled keys (`DeadmanHttpServer.kt`):** `parseTuneParams` now accepts both `target` and `target_deg` (matching `StatusResponse.tune.target_deg` JSON) and rejects unknown, duplicate, or conflicting query keys with `HTTP 400` instead of silently ignoring them with `HTTP 200`.
+  3. **Eliminated out-of-order `TUNE` race (`PicoUsbBridge.kt`, `MainActivity.kt`):** Replaced unconstrained `Dispatchers.IO` launches in `sendTune()` with an atomic conflated `pendingTuneLine` drained on `Dispatchers.IO.limitedParallelism(1)` (and synchronized `tuneLock` around `tuneSettings` + `sendTune`), guaranteeing Pico W always receives the latest PID config in order.
+* **Observations / Empirical Evidence:**
+  - Verified via `javap` against `nanohttpd-2.3.1` that `session.parameters` exposes only actual query keys (no synthetic `QUERY_STRING` entry), and against `kotlinx-coroutines-core` that `limitedParallelism(1)` is stable public API.
+  - Added JUnit coverage in `ScooterCoreTest.kt` for `target_deg` alias, unknown/duplicate `/tune` key rejection, and unplugged-USB disarming.
+* **Learning / Root Cause:** Writing an explicit interface specification forces every field name (`target` vs `target_deg`), precondition (`usbConnected` vs `armed`), and ordering guarantee (`TUNE` over multi-threaded IO) into the open.
+* **Action / Rules Updated:** Updated `protocol/INTERFACE_CONTRACT.md` (§3.1, §4.2, §4.3) and `ScooterCoreTest.kt`.
+---

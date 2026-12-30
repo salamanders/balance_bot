@@ -30,6 +30,7 @@ import kotlinx.coroutines.launch
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Low-latency (~1-2 ms) USB CDC serial link from Pixel 4 to Raspberry Pi Pico W.
@@ -47,6 +48,7 @@ class PicoUsbBridge(
     private val usbManager = context.getSystemService(Context.USB_SERVICE) as UsbManager
     private val lifecycleLock = Any()
     private val writeLock = Any()
+    private val controlDispatcher = Dispatchers.IO.limitedParallelism(1)
 
     @Volatile private var port: UsbSerialPort? = null
     private var ioManager: SerialInputOutputManager? = null
@@ -57,6 +59,7 @@ class PicoUsbBridge(
 
     // Conflated 1-slot buffer: always sends the freshest 100 Hz IMU sample instead of queueing stale tilt
     private val txChannel = Channel<QueuedTx>(Channel.CONFLATED)
+    private val pendingTuneLine = AtomicReference<String?>(null)
     private val stopPending = AtomicBoolean(false)
     private val stopEpoch = AtomicLong(0L)
 
@@ -212,7 +215,7 @@ class PicoUsbBridge(
     }
 
     fun sendTune(tune: TuneSettings) {
-        enqueueControlLine(
+        pendingTuneLine.set(
             PicoProtocol.formatTune(
                 tune.kp,
                 tune.ki,
@@ -221,13 +224,17 @@ class PicoUsbBridge(
                 PwmPercent(tune.minPwm),
             ),
         )
+        scope.launch(controlDispatcher) {
+            val latest = pendingTuneLine.getAndSet(null) ?: return@launch
+            writeSync(latest)
+        }
     }
 
-    /* NEXT ROUND (1.j, 1.k, 1.l, 1.m): MAP, SIM, SELFTEST, and DIAG USB commands
-    fun sendMapping(map: MapSettings) { enqueueControlLine(PicoProtocol.formatMap(map)) }
-    fun sendSimMode(enabled: Boolean) { enqueueControlLine(PicoProtocol.formatSim(enabled)) }
-    fun sendSelfTest() { enqueueControlLine("SELFTEST\n") }
-    fun requestDiagnostics() { enqueueControlLine("DIAG\n") }
+    /* NEXT ROUND (1.j, 1.k, 1.l, 1.m): MAP, SIM, SELFTEST, and DIAG USB commands (dispatch via controlDispatcher)
+    fun sendMapping(map: MapSettings) { scope.launch(controlDispatcher) { writeSync(PicoProtocol.formatMap(map)) } }
+    fun sendSimMode(enabled: Boolean) { scope.launch(controlDispatcher) { writeSync(PicoProtocol.formatSim(enabled)) } }
+    fun sendSelfTest() { scope.launch(controlDispatcher) { writeSync("SELFTEST\n") } }
+    fun requestDiagnostics() { scope.launch(controlDispatcher) { writeSync("DIAG\n") } }
     */
 
     fun sendEmergencyStop() {
@@ -247,12 +254,6 @@ class PicoUsbBridge(
 
     private fun drainTxChannel() {
         txChannel.tryReceive()
-    }
-
-    private fun enqueueControlLine(line: String) {
-        scope.launch(Dispatchers.IO) {
-            writeSync(line)
-        }
     }
 
     private fun writeSync(
@@ -336,6 +337,7 @@ class PicoUsbBridge(
             writerJob?.cancel()
             writerJob = null
             drainTxChannel()
+            pendingTuneLine.set(null)
             stopPending.set(false)
             if (expectedPort == null) {
                 permissionRequestPending = false
